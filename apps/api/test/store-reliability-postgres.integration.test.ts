@@ -1,0 +1,308 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import type pg from "pg";
+import { PgStore, type Meeting } from "../src/store.js";
+
+// An explicitly selected disposable, socket-only cluster is required. This test
+// never reads DATABASE_URL or connects to an application's database.
+const socket = process.env.COVEMEET_RELIABILITY_PG_SOCKET;
+const port = Number(process.env.COVEMEET_RELIABILITY_PG_PORT ?? "55447");
+const databaseUrl = process.env.PHONE_TEST_DATABASE_URL;
+const enabled = Boolean(socket || databaseUrl);
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
+async function fixture(t: TestContext) {
+  let url: string;
+  if (socket) {
+    assert.ok(path.isAbsolute(socket));
+    assert.match(path.basename(socket), /^covemeet-reliability-[A-Za-z0-9]+$/);
+    assert.ok(Number.isInteger(port) && port > 1024 && port < 65536);
+    url = `postgres://covemeet_reliability@${encodeURIComponent(socket)}:${port}/covemeet_reliability_test`;
+  } else {
+    const parsed = new URL(databaseUrl!);
+    assert.ok(["127.0.0.1", "localhost", "phone-postgres"].includes(parsed.hostname));
+    assert.equal(parsed.pathname, "/covemeet_phone_test", "Disposable database required");
+    url = databaseUrl!;
+  }
+  const stores: PgStore[] = [];
+  const code = `reliability-${randomUUID()}`;
+  async function open(options = "") {
+    const store = new PgStore(url);
+    store.pool.options.max = 1;
+    store.pool.options.options = options;
+    stores.push(store);
+    return store;
+  }
+  const store = await open();
+  t.after(async () => {
+    try {
+      await store.pool.query("DELETE FROM schedules WHERE id=$1", [code]);
+      await store.pool.query("DELETE FROM meetings WHERE code=$1", [code]);
+    } finally {
+      await Promise.all(stores.map((item) => item.close()));
+    }
+  });
+  await store.init();
+  const meeting: Meeting = {
+    id: code,
+    code,
+    room: `${code}-room`,
+    title: "Reliability fixture",
+    mode: "meeting",
+    locked: false,
+    ended: false,
+    recordingAllowed: false,
+    createdAt: Date.now(),
+    revision: 1,
+    passwordHash: "unused-local-fixture",
+    hostTokenExpiresAt: 0,
+    bans: { ip: [], device: [] },
+    breakouts: [],
+    messages: [],
+    recordings: [],
+    participants: [{
+      id: "guest",
+      name: "Guest",
+      role: "participant",
+      status: "admitted",
+      audioAllowed: true,
+      videoAllowed: true,
+      mediaVersion: 1,
+      tokenHash: "fixture-session",
+      expiresAt: Date.now() + 60_000,
+      ipHash: "fixture-ip",
+      deviceHash: "fixture-device",
+      breakoutId: null,
+    }],
+  };
+  await store.create(meeting);
+  return { store, open, code, meeting, url };
+}
+
+test("PostgreSQL preserves every concurrent meeting mutation across independent stores", { skip: !enabled }, async (t) => {
+  const { store, open, code } = await fixture(t);
+  const peer = await open();
+  const count = 24;
+  await Promise.all(Array.from({ length: count }, (_, index) =>
+    (index % 2 ? peer : store).change(code, async (meeting) => {
+      // Yield while holding the row lock so multiple connections overlap.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      meeting.bans.device.push(`blocked-device-${index}`);
+      meeting.locked = true;
+    }),
+  ));
+  const saved = await peer.get(code);
+  assert.equal(saved.revision, count + 1);
+  assert.equal(saved.locked, true);
+  assert.deepEqual(new Set(saved.bans.device), new Set(
+    Array.from({ length: count }, (_, index) => `blocked-device-${index}`),
+  ));
+  assert.equal(saved.bans.device.length, count);
+});
+
+test("PostgreSQL rolls back a rejected callback before a competing writer proceeds", { skip: !enabled }, async (t) => {
+  const { store, open, code, meeting } = await fixture(t);
+  const peer = await open();
+  const entered = deferred(), release = deferred();
+  const expected = new Error("Local callback rejected");
+  const rejected = store.change(code, async (current) => {
+    current.locked = true;
+    current.bans.device.push("must-roll-back");
+    current.participants[0]!.status = "banned";
+    entered.resolve();
+    await release.promise;
+    throw expected;
+  });
+  const rejection = assert.rejects(rejected, (error) => error === expected);
+  await entered.promise;
+  const competing = peer.change(code, (current) => {
+    assert.deepEqual(current, meeting);
+    current.title = "Committed after rollback";
+  });
+  release.resolve();
+  await Promise.all([rejection, competing]);
+  assert.deepEqual(await store.get(code), {
+    ...meeting,
+    title: "Committed after rollback",
+    revision: 2,
+  });
+});
+
+test("PostgreSQL lock timeout rejects cleanly and the same pool can retry", { skip: !enabled }, async (t) => {
+  const { store, open, code } = await fixture(t);
+  const impatient = await open("-c lock_timeout=50ms");
+  const entered = deferred(), release = deferred();
+  const holding = store.change(code, async (meeting) => {
+    entered.resolve();
+    await release.promise;
+    meeting.locked = true;
+  });
+  await entered.promise;
+  try {
+    await assert.rejects(impatient.change(code, () => {
+      assert.fail("A callback must not run before acquiring the row lock");
+    }), (error: unknown) => (error as { code?: string }).code === "55P03");
+  } finally {
+    release.resolve();
+    await holding;
+  }
+  await impatient.change(code, (meeting) => {
+    assert.equal(meeting.locked, true);
+    meeting.participants[0]!.status = "banned";
+  });
+  const saved = await store.get(code);
+  assert.equal(saved.revision, 3);
+  assert.equal(saved.participants[0].status, "banned");
+});
+
+test("PostgreSQL serialization failure leaves no partial mutation and permits retry", { skip: !enabled }, async (t) => {
+  const { store, code, meeting } = await fixture(t);
+  await assert.rejects(store.change(code, (current) => {
+    current.locked = true;
+    current.bans.device.push("must-roll-back");
+    // A malformed callback result must not leave an open transaction behind.
+    Object.assign(current, { invalid: 1n });
+  }), /BigInt/);
+  assert.deepEqual(await store.get(code), meeting);
+  await store.change(code, (current) => { current.locked = true; });
+  assert.deepEqual(await store.get(code), { ...meeting, locked: true, revision: 2 });
+});
+
+test("PostgreSQL state polling and a replacement store retain committed bans and session replacement", { skip: !enabled }, async (t) => {
+  const { store, open, code } = await fixture(t);
+  const first = await store.getState(code, "fixture-session");
+  assert.equal(first?.candidates[0]?.status, "admitted");
+  const writer = await open();
+  // A direct moderation write deliberately does not increment Meeting.revision.
+  await writer.pool.query(
+    `UPDATE meetings SET data=jsonb_set(jsonb_set(jsonb_set(jsonb_set(data,
+      '{locked}', 'true'), '{participants,0,status}', '"banned"'),
+      '{bans,device}', '["fixture-device"]'),
+      '{participants,0,tokenHash}', '"replacement-session"') WHERE code=$1`,
+    [code],
+  );
+  for (const reader of [store, await open()]) {
+    const stale = await reader.getState(code, "fixture-session");
+    assert.deepEqual(stale?.candidates, []);
+    const current = await reader.getState(code, "replacement-session");
+    assert.equal(current?.meeting.locked, true);
+    assert.equal(current?.meeting.revision, 1);
+    assert.equal(current?.candidates[0]?.status, "banned");
+    assert.deepEqual(current?.meeting.bans.device, ["fixture-device"]);
+  }
+  assert.equal(first?.candidates[0]?.status, "admitted");
+  assert.equal(first?.meeting.locked, false);
+});
+
+test("PostgreSQL reusing a row after deletion does not revive its cached participant", { skip: !enabled }, async (t) => {
+  const { store, code, meeting } = await fixture(t);
+  await store.getState(code, "fixture-session");
+  await store.pool.query("DELETE FROM meetings WHERE code=$1", [code]);
+  assert.equal(await store.getState(code, "fixture-session"), null);
+  const replacement = structuredClone(meeting);
+  replacement.participants[0]!.tokenHash = "new-session";
+  replacement.participants[0]!.status = "waiting";
+  await store.create(replacement);
+  assert.deepEqual((await store.getState(code, "fixture-session"))?.candidates, []);
+  assert.equal((await store.getState(code, "new-session"))?.candidates[0]?.status, "waiting");
+});
+
+test("PostgreSQL disconnects reject the operation without crashing and a healthy request recovers", { skip: !enabled }, async (t) => {
+  for (const operation of ["meeting", "schedule", "recording"]) {
+    await t.test(operation, async (t) => {
+      const { store, code, url } = await fixture(t);
+      const now = Date.now();
+      await store.createSchedule({
+        id: code, title: "Schedule fixture", hostName: "Host", mode: "meeting",
+        passwordHash: "unused", startsAt: now, endsAt: now + 60_000,
+        timeZone: "UTC", status: "started", revision: 1, createdAt: now,
+        organizerHash: "unused", organizerGeneration: 1,
+        organizerExpiresAt: now + 60_000, calendarUid: code,
+        calendarSequence: 0, calendarStamp: now, meetingCode: code,
+      });
+      // Isolate an unhandled driver error so a regression fails this assertion
+      // instead of terminating the entire test runner.
+      const script = `
+        import assert from 'node:assert/strict';
+        import pg from 'pg';
+        import { PgStore } from ${JSON.stringify(new URL("../src/store.js", import.meta.url).href)};
+        const store = new PgStore(process.env.RELIABILITY_CHILD_DATABASE_URL);
+        store.pool.options.max = 1;
+        const control = new pg.Pool({connectionString: process.env.RELIABILITY_CHILD_DATABASE_URL, max: 1});
+        const code = ${JSON.stringify(code)}, operation = ${JSON.stringify(operation)};
+        let connection;
+        store.pool.on('connect', (client) => { connection = client; });
+        try {
+          const before = await store.get(code);
+          const beforeSchedule = await store.getSchedule(code);
+          const killed = connection.processID;
+          const disconnect = async () => {
+            const result = await control.query('SELECT pg_terminate_backend($1) AS terminated', [killed]);
+            assert.equal(result.rows[0].terminated, true);
+            await new Promise((resolve) => setTimeout(resolve, 30));
+          };
+          await assert.rejects(async () => {
+            if (operation === 'meeting') return store.change(code, async (meeting) => {
+              meeting.locked = true;
+              meeting.bans.device.push('uncommitted-ban');
+              await disconnect();
+              return 'must not acknowledge';
+            });
+            if (operation === 'schedule') return store.withSchedule(code, async (schedule, meeting) => {
+              schedule.title = 'uncommitted schedule';
+              meeting.locked = true;
+              await disconnect();
+              return {value: 'must not acknowledge'};
+            });
+            return store.withRecordingLock(code, 'local-recording', async () => {
+              await disconnect();
+              return 'must not acknowledge';
+            });
+          }, /connection|ownership/i);
+          assert.deepEqual(await store.get(code), before);
+          assert.deepEqual(await store.getSchedule(code), beforeSchedule);
+          assert.notEqual(connection.processID, killed, 'Dead connection was reused');
+          await store.change(code, (meeting) => { meeting.locked = true; });
+          assert.equal((await store.get(code)).locked, true);
+          if (operation === 'recording') {
+            const recovered = await store.withRecordingLock(code, 'local-recording', async () => 'recovered');
+            assert.deepEqual(recovered, {acquired: true, value: 'recovered'});
+          }
+          console.log('operation rejected; state rolled back; pool recovered');
+        } finally {
+          await Promise.all([store.close(), control.end()]);
+        }
+      `;
+      const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
+        encoding: "utf8", timeout: 10_000,
+        env: { ...process.env, RELIABILITY_CHILD_DATABASE_URL: url },
+      });
+      assert.equal(child.error, undefined, child.error?.message);
+      assert.equal(child.signal, null, child.stderr);
+      assert.equal(child.status, 0, child.stderr);
+      assert.match(child.stdout, /state rolled back; pool recovered/);
+    });
+  }
+});
+
+test("PostgreSQL repeated transaction checkout removes its connection error listener", { skip: !enabled }, async (t) => {
+  const { store, code } = await fixture(t);
+  let client: pg.PoolClient | undefined;
+  store.pool.on("acquire", (current) => { client = current; });
+  await store.change(code, () => {});
+  assert.ok(client);
+  const idleListeners = client.listenerCount("error");
+  for (let index = 0; index < 20; index++) {
+    await store.change(code, () => {});
+    assert.equal(client.listenerCount("error"), idleListeners);
+  }
+  assert.equal(idleListeners, 1, "Only the pool's idle-connection handler should remain");
+});

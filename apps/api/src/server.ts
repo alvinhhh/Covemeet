@@ -1,3 +1,5 @@
+import { registerSchedules } from "./schedules.js";
+import { createReadiness } from "./readiness.js";
 import {
   completeMediaFence,
   fenceParticipantMedia,
@@ -132,6 +134,14 @@ export const brandingSchema = z
   })
   .strict();
 export async function createApp(config: Config, store: Store, media: Media) {
+  const readiness = createReadiness({
+    database: (signal) => store.ready(signal),
+    meetingServer: async (signal) => {
+      if (!media.available || !media.ready)
+        throw new Error("Meeting server unavailable");
+      await media.ready(signal);
+    },
+  });
   const app = Fastify({
     logger: false,
     trustProxy: config.trustProxy,
@@ -248,7 +258,7 @@ export async function createApp(config: Config, store: Store, media: Media) {
         throw new HttpError(403, "Request verification failed");
       const portalAction =
         config.edition === "self-hosted" &&
-        (route === "/api/meetings" || route?.startsWith("/api/admin/"));
+        (route === "/api/meetings" || route?.startsWith("/api/schedules") || route?.startsWith("/api/admin/"));
       if (
         req.headers.origin &&
         req.headers.origin !== config.origin &&
@@ -539,6 +549,10 @@ export async function createApp(config: Config, store: Store, media: Media) {
       );
   }
   app.get("/api/health", async () => ({ ok: true }));
+  app.get("/api/ready", { config: { rateLimit: false } }, async (_req, reply) => {
+    const status = await readiness.check();
+    return reply.code(status.ok ? 200 : 503).send(status);
+  });
   app.get("/api/config", async () => ({
     phoneAvailable: config.phoneEnabled,
     edition: config.edition,
@@ -751,6 +765,7 @@ export async function createApp(config: Config, store: Store, media: Media) {
     body: z.infer<typeof meetingInput> & { customCode?: string },
     hostToken: string,
     assignedCode = false,
+    preparedPasswordHash?: string,
   ): Promise<Meeting> {
     const code = body.customCode
       ? normalizeCode(
@@ -793,7 +808,7 @@ export async function createApp(config: Config, store: Store, media: Media) {
         graceSeconds: config.hostAbsenceGraceSeconds,
         lastSeenAt: Date.now(),
       },
-      passwordHash: await passwordHash(body.password),
+      passwordHash: preparedPasswordHash ?? await passwordHash(body.password),
       hostTokenHash: digest(hostToken),
       hostTokenExpiresAt: Date.now() + 30 * 60000,
       limits: {
@@ -827,6 +842,9 @@ export async function createApp(config: Config, store: Store, media: Media) {
     });
     return m;
   }
+  registerSchedules(app, config, store, (schedule, token) => buildMeeting({
+    title: schedule.title, hostName: schedule.hostName, mode: schedule.mode, password: "",
+  }, token, true, schedule.passwordHash), admin);
   app.get("/api/meetings/:code/branding", async (req) => {
     const meeting = await find(req);
     return { brandingProfileId: meeting.hosted?.brandingProfileId ?? null };
@@ -1259,8 +1277,15 @@ export async function createApp(config: Config, store: Store, media: Media) {
     const { token } = z.object({ token: z.string().max(256) }).parse(req.body);
     const code = codeOf(req);
     const snapshot = await store.get(code);
-    if (snapshot?.hosted?.billingOwnerId && snapshot.lifecycle) {
-      const fenced = await store.withHostedReentry(code, (m) => {
+    if (snapshot?.lifecycle && (snapshot.hosted?.billingOwnerId || snapshot.scheduleId)) {
+      const changeReentry = <T>(change: (m: Meeting) => T) => snapshot.scheduleId
+        ? store.change(code, m => {
+            if (m.scheduleId !== snapshot.scheduleId) throw new HttpError(403, "Host authority changed");
+            active(m);
+            return change(m);
+          })
+        : store.withHostedReentry(code, change);
+      const fenced = await changeReentry((m) => {
         const reentry = m.hostReentry;
         if (
           !reentry ||
@@ -1284,7 +1309,7 @@ export async function createApp(config: Config, store: Store, media: Media) {
       if (fenced.host.enforcementPending)
         await enforce(fenced.meeting, [fenced.host]);
       const session = randomToken();
-      const id = await store.withHostedReentry(code, (m) => {
+      const id = await changeReentry((m) => {
         const host = m.participants.find((p) => p.role === "host")!;
         if (
           m.hostReentry?.phase !== "fenced" ||
@@ -2981,25 +3006,31 @@ export async function createApp(config: Config, store: Store, media: Media) {
   let deliveryCursor = 0;
   let retentionPass: Promise<void> | undefined;
   let retentionAfter: string | undefined;
+  let scheduleRetentionAfter: string | undefined;
   let retentionNextAt = 0;
   let closing = false;
   const timer = setInterval(() => {
     if (
       !closing &&
       !retentionPass &&
-      config.meetingDataRetentionMode === "delete" &&
+      (config.edition === "self-hosted" ||
+        config.meetingDataRetentionMode === "delete") &&
       Date.now() >= retentionNextAt
     ) {
       retentionNextAt = Date.now() + 60000;
-      retentionPass = store
-        .retainEndedMeetings(
+      retentionPass = (async () => {
+        if (config.edition === "self-hosted") {
+          const result = await store.expireSchedules(Date.now() - 30 * 86400000, scheduleRetentionAfter);
+          scheduleRetentionAfter = result.nextAfter ?? undefined;
+        }
+        if (config.meetingDataRetentionMode !== "delete") return;
+        const result = await store.retainEndedMeetings(
           Math.max(0, Date.now() - config.meetingDataRetentionDays * 86400000),
           false,
           retentionAfter,
-        )
-        .then((result) => {
-          retentionAfter = result.nextAfter ?? undefined;
-        })
+        );
+        retentionAfter = result.nextAfter ?? undefined;
+      })()
         .catch(() => {
           console.error("Meeting retention pass failed; retrying next minute");
         })
@@ -3121,6 +3152,7 @@ export async function createApp(config: Config, store: Store, media: Media) {
   timer.unref();
   // Upgraded connections must close before Fastify waits for the HTTP server.
   app.addHook("preClose", async () => {
+    readiness.close();
     closing = true;
     clearInterval(timer);
     media.close();

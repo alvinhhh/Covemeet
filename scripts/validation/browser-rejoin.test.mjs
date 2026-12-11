@@ -375,15 +375,32 @@ test(
         .getByRole("button", { name: "Lock meeting", exact: true })
         .waitFor();
       stage = "fresh waiting session";
+      // A burst of guests can briefly occupy every password worker. Keep the
+      // real second request and assert exactly one resulting admission.
+      const joinUrl = new URL(path("/join"), base).href;
+      let joinAttempts = 0;
+      const observeJoin = (req) => {
+        if (req.url() === joinUrl && req.method() === "POST") joinAttempts++;
+      };
+      guest.on("request", observeJoin);
+      await guest.route(joinUrl, (route) => route.fulfill({
+        status: 429,
+        headers: { "Retry-After": "1" },
+        json: { error: "Password verification is busy. Try again shortly." },
+      }), { times: 1 });
       await guest
-        .getByRole("button", { name: "Request to join", exact: true })
+        .getByRole("button", { name: "Retry join", exact: true })
         .click();
+      await guest.getByText(/Join requests are busy/).waitFor();
       await guest
         .getByText("The host will admit you when the meeting is ready.", {
           exact: true,
         })
         .waitFor();
       const waiting = (await pageRequest(guest, "GET", "/state")).data;
+      guest.off("request", observeJoin);
+      assert.equal(joinAttempts, 2);
+      checks.push("temporary join throttling retries once without editing the form");
       assert.equal(waiting.me.status, "waiting");
       assert.equal(waiting.me.role, "participant");
       assert.notEqual(waiting.me.id, admitted.me.id);

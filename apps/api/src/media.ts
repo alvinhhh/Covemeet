@@ -40,6 +40,7 @@ import { reactionDelivery, REACTION_TOPIC } from "./reactions.js";
 
 export interface Media {
   available: boolean;
+  ready?(signal: AbortSignal): Promise<void>;
   token(m: Meeting, p: Participant): Promise<string>;
   remove(m: Meeting, p: Participant): Promise<void>;
   sendReaction(code: string, reactionId: string): Promise<void>;
@@ -64,6 +65,59 @@ export class LiveMedia implements Media {
       config.livekitSecret,
     );
     this.verifier = new TokenVerifier(config.livekitKey, config.livekitSecret);
+  }
+  async ready(signal?: AbortSignal) {
+    if (!this.available || this.closing)
+      throw new Error("Meeting server unavailable");
+    const timeout = AbortSignal.timeout(1500);
+    const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const token = new AccessToken(
+      this.config.livekitKey, this.config.livekitSecret, { ttl: 30 },
+    );
+    token.addGrant({ roomList: true });
+    // Exercise authenticated room service without enumerating meeting names.
+    // Read only a bounded response and never log upstream error bodies.
+    const response = await fetch(
+      new URL(
+        "/twirp/livekit.RoomService/ListRooms",
+        this.config.livekitUrl.replace(/^ws/, "http"),
+      ),
+      {
+        method: "POST",
+        signal: bounded,
+        redirect: "error",
+        headers: {
+          Authorization: `Bearer ${await token.toJwt()}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ names: ["covemeet-readiness-probe"] }),
+      },
+    );
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error("Meeting server unavailable");
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > 16384) throw new Error("Invalid readiness response");
+        chunks.push(value);
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (
+        !body || typeof body !== "object" || Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== "rooms") ||
+        (body.rooms !== undefined && !Array.isArray(body.rooms))
+      )
+        throw new Error("Invalid readiness response");
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
   }
   async token(m: Meeting, p: Participant) {
     requireMeetingAccess(m);

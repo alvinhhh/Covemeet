@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { api, ApiError, meetingPath, retryAfterMs } from "../src/api";
+import {
+  JOIN_ATTEMPTS,
+  joinRetryDelay,
+  retryGuestJoin,
+  waitForJoinRetry,
+} from "../src/join-retry";
+
+const signal = () => new AbortController().signal;
+const busy = (delay?: number) =>
+  new ApiError("Password verification is busy. Try again shortly.", 429, delay);
+
+test("Retry-After accepts server seconds or HTTP dates and ignores invalid values", () => {
+  const now = Date.parse("2026-12-11T12:00:00Z");
+  assert.equal(retryAfterMs("60", now), 60000);
+  assert.equal(retryAfterMs(" 0 ", now), 0);
+  assert.equal(retryAfterMs("Fri, 11 Dec 2026 12:01:00 GMT", now), 60000);
+  for (const value of [
+    null,
+    "",
+    "-1",
+    "nonsense",
+    "Infinity",
+    "1e9",
+    "Fri, 11 Dec 2026 11:00:00 GMT",
+  ])
+    assert.equal(retryAfterMs(value, now), undefined, String(value));
+});
+
+test("short throttling uses bounded exponential jitter and never retries access or network errors", () => {
+  assert.equal(
+    joinRetryDelay(busy(), 0, () => 0),
+    750,
+  );
+  assert.equal(
+    joinRetryDelay(busy(), 0, () => 1),
+    1500,
+  );
+  assert.equal(
+    joinRetryDelay(busy(), 1, () => 0.5),
+    2250,
+  );
+  assert.equal(
+    joinRetryDelay(busy(3000), 0, () => 0),
+    3000,
+  );
+  assert.equal(
+    joinRetryDelay(busy(60000), 0, () => 0),
+    undefined,
+  );
+  assert.equal(
+    joinRetryDelay(busy(), JOIN_ATTEMPTS - 1, () => 0),
+    undefined,
+  );
+  for (const status of [400, 401, 403, 404, 409, 410, 500, 503])
+    assert.equal(joinRetryDelay(new ApiError("Failure", status), 0), undefined);
+  assert.equal(
+    joinRetryDelay(new TypeError("Network response lost"), 0),
+    undefined,
+  );
+});
+
+test("guest API retry preserves request input, cookies, verification headers and cancellation", async (t) => {
+  const controller = new AbortController();
+  const body = { name: "Unchanged name", password: "unchanged-password" };
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url, init: RequestInit) => {
+    assert.equal(url, "/api/meetings/ROOM%2FCODE/join");
+    assert.equal(init.method, "POST");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.signal, controller.signal);
+    assert.deepEqual(JSON.parse(init.body as string), body);
+    assert.deepEqual(init.headers, {
+      "Content-Type": "application/json",
+      "X-Requested-With": "MeetingPlatform",
+    });
+    return ++calls === 1
+      ? Response.json(
+          { error: "Too many attempts" },
+          { status: 429, headers: { "Retry-After": "1" } },
+        )
+      : Response.json({ participantId: "existing-or-new-session" });
+  });
+  const statuses: object[] = [];
+  const waits: number[] = [];
+  const result = await retryGuestJoin(
+    () =>
+      api(
+        meetingPath("ROOM/CODE", "/join"),
+        body,
+        undefined,
+        controller.signal,
+      ),
+    {
+      signal: controller.signal,
+      random: () => 0,
+      onRetry: (status) => statuses.push(status),
+      wait: async (delay, abort) => {
+        waits.push(delay);
+        assert.equal(abort, controller.signal);
+      },
+    },
+  );
+  assert.deepEqual(result, { participantId: "existing-or-new-session" });
+  assert.equal(calls, 2);
+  assert.deepEqual(waits, [1000]);
+  assert.deepEqual(statuses, [{ delayMs: 1000, attempt: 2, attempts: 4 }]);
+});
+
+test("persistent busy responses stop after four attempts with bounded total wait", async () => {
+  let calls = 0;
+  const waits: number[] = [];
+  await assert.rejects(
+    retryGuestJoin(
+      async () => {
+        calls++;
+        throw busy();
+      },
+      {
+        signal: signal(),
+        onRetry() {},
+        random: () => 0,
+        wait: async (delay) => {
+          waits.push(delay);
+        },
+      },
+    ),
+    { status: 429 },
+  );
+  assert.equal(calls, 4);
+  assert.deepEqual(waits, [750, 1500, 3000]);
+  assert.ok(waits.reduce((sum, wait) => sum + wait, 0) <= 10000);
+});
+
+test("long cooldowns stop immediately for manual retry and retain server retry time", async () => {
+  const error = busy(60000);
+  let calls = 0,
+    waits = 0,
+    statuses = 0;
+  await assert.rejects(
+    retryGuestJoin(
+      async () => {
+        calls++;
+        throw error;
+      },
+      {
+        signal: signal(),
+        onRetry() {
+          statuses++;
+        },
+        wait: async () => {
+          waits++;
+        },
+      },
+    ),
+    (failure) => failure === error && error.retryAfterMs === 60000,
+  );
+  assert.equal(calls, 1);
+  assert.equal(waits, 0);
+  assert.equal(statuses, 0);
+});
+
+test("access rejection and an uncertain network result never trigger another password attempt", async () => {
+  for (const error of [
+    new ApiError("Invalid credentials", 403),
+    new ApiError("Meeting full", 409),
+    new ApiError("Meeting ended", 410),
+    new TypeError("Connection lost"),
+  ]) {
+    let calls = 0;
+    await assert.rejects(
+      retryGuestJoin(
+        async () => {
+          calls++;
+          throw error;
+        },
+        {
+          signal: signal(),
+          onRetry() {
+            assert.fail("must not retry");
+          },
+        },
+      ),
+      (failure) => failure === error,
+    );
+    assert.equal(calls, 1);
+  }
+});
+
+test("canceling route or form work clears the retry timer before another request", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const controller = new AbortController();
+  let calls = 0,
+    retrying!: () => void;
+  const scheduled = new Promise<void>((resolve) => {
+    retrying = resolve;
+  });
+  const pending = retryGuestJoin(
+    async () => {
+      calls++;
+      throw busy();
+    },
+    {
+      signal: controller.signal,
+      random: () => 0,
+      onRetry: () => retrying(),
+    },
+  );
+  await scheduled;
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  t.mock.timers.tick(60000);
+  assert.equal(calls, 1);
+});
+
+test("abandoned requests cannot report late success or schedule another retry", async () => {
+  for (const succeed of [true, false]) {
+    const controller = new AbortController();
+    let complete!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    const pending = retryGuestJoin(
+      async () => {
+        await gate;
+        if (!succeed) throw busy();
+        return "late-success";
+      },
+      {
+        signal: controller.signal,
+        onRetry() {
+          assert.fail("must not retry abandoned request");
+        },
+      },
+    );
+    controller.abort();
+    complete();
+    await assert.rejects(pending, { name: "AbortError" });
+  }
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    retryGuestJoin(
+      async () => {
+        assert.fail("must not send abandoned request");
+      },
+      {
+        signal: controller.signal,
+        onRetry() {},
+      },
+    ),
+    { name: "AbortError" },
+  );
+  assert.throws(() => waitForJoinRetry(1000, controller.signal), {
+    name: "AbortError",
+  });
+});

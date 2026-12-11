@@ -13,7 +13,7 @@
   "dependencies": {
     "@livekit/rtc-node": "1.1.0",
     "livekit-server-sdk": "2.19.1",
-    "ws": "8.22.0",
+    "ws": "8.23.2",
     "zod": "4.6.6"
   },
   "devDependencies": {

@@ -174,9 +174,22 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public status: number,
+    public retryAfterMs?: number,
   ) {
     super(message);
   }
+}
+
+export function retryAfterMs(
+  value: string | null,
+  now = Date.now(),
+): number | undefined {
+  if (!value?.trim()) return undefined;
+  const text = value.trim();
+  const delay = /^\d+$/.test(text)
+    ? Number(text) * 1000
+    : Date.parse(text) - now;
+  return Number.isFinite(delay) && delay >= 0 ? delay : undefined;
 }
 
 export async function api<T>(
@@ -204,6 +217,7 @@ export async function api<T>(
     throw new ApiError(
       data?.error ?? `Request failed (${response.status}).`,
       response.status,
+      retryAfterMs(response.headers.get("Retry-After")),
     );
   return data as T;
 }

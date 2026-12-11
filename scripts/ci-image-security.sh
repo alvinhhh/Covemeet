@@ -24,7 +24,7 @@ core_vex_ready() {
   local reference=$1 image=$2 container='' result=0 directory="$temporary/core-runtime"
   [[ "$reference" == covemeet-core:generation-test ]] || return 1
   [[ -z "$(git ls-files --others --exclude-standard -- .dockerignore Dockerfile package.json package-lock.json apps/api packages)" ]] || return 1
-  [[ "$(git ls-files -z -- .dockerignore Dockerfile package.json package-lock.json apps/api packages | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1)" == 506a12ca150311d34f0022b60dc31ceebcb580b558c6439e87426a0c270ab9ce ]] || return 1
+  [[ "$(git ls-files -z -- .dockerignore Dockerfile package.json package-lock.json apps/api packages | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1)" == 465527b2f7580db385728c7f976f55baafe005a5292066d42cdd5ae818c7c136 ]] || return 1
   [[ "$(docker image inspect --format '{{.Architecture}}|{{.Config.User}}|{{json .Config.Cmd}}|{{json .Config.Entrypoint}}' "$image")" == 'amd64|node|["node","apps/api/dist/index.js"]|["docker-entrypoint.sh"]' ]] || return 1
   mkdir -p "$directory"
   container=$(docker create "$image") || return 1
@@ -81,7 +81,7 @@ a90205500fbd60bed950af82c7d798853365898b863efd132fa6259bf1e14a86 /usr/local/bin/
     asterisk)
       gate_equal reference covemeet-asterisk:local "$reference" "$diagnostics" || return 1
       set -- .dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml
-      expected_source=4dd014d6b3e1511dc416d62fbb1ee7fc069f3c2f1766f5ee039627a8fa174d5e
+      expected_source=8591910868cbff712bbe5ac6e23de39168f01ade606f76f5e538e3bd07281ac7
       expected_config='amd64|10001:10001|["/usr/sbin/asterisk","-f","-n","-C","/etc/asterisk/asterisk.conf"]|null'
       files='3fd6eb6dabc170527b79cfcf67b0097bc7beef8cd6f98f1866323750ae496520 /usr/lib/libasteriskssl.so.1
 6f6a1356880c1b3b8bcf18a47954e1ade48a1014fea60568f11d8db5fcac9aff /usr/lib/libasteriskpj.so.2

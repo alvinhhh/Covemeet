@@ -14,6 +14,18 @@ import { promisify } from "node:util";
 process.umask(0o077);
 const root = fileURLToPath(new URL("..", import.meta.url));
 const run = promisify(execFile);
+const args = process.argv.slice(2);
+assert.ok(
+  args.length === 0 || (args.length === 1 && args[0] === "--scheduling-only"),
+  "Usage: node scripts/browser-rejoin-test.mjs [--scheduling-only]",
+);
+const tests = [
+  ...(args.length ? [] : [
+    "scripts/validation/scheduling-controls.test.mjs",
+    "scripts/validation/browser-rejoin.test.mjs",
+  ]),
+  "scripts/validation/browser-scheduling.test.mjs",
+];
 const dockerEnv = { ...process.env };
 for (const name of Object.keys(dockerEnv))
   if (name.startsWith("BROWSER_REJOIN_")) delete dockerEnv[name];
@@ -128,6 +140,7 @@ await writeFile(
 await chmod(path.join(directory, "livekit.yaml"), 0o444);
 const owner = {
   project,
+  tests,
   image,
   livekit,
   postgres,
@@ -211,16 +224,19 @@ try {
   try {
     output = await run(
       process.execPath,
-      ["--test", "scripts/validation/browser-rejoin.test.mjs"],
+      ["--test", "--test-concurrency=1", ...tests],
       {
         cwd: root,
-        timeout: 115000,
+        timeout: 115000 * tests.length,
         maxBuffer: 1024 * 1024,
         env: {
           ...process.env,
           BASE_URL: base,
           BROWSER_EXECUTABLE: browser,
           BROWSER_REJOIN_CREATION_KEY_FILE: keyFile,
+          BROWSER_REJOIN_OUTPUT_DIR: results,
+          SCHEDULING_CONTROLS_OUTPUT: path.join(results, "controls"),
+          SCHEDULING_CONTROLS_PREFLIGHT: "0",
         },
       },
     );

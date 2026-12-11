@@ -42,6 +42,7 @@ import { Icon } from "./icons";
 import "./styles.css";
 import { brandLogo } from "./brand";
 import { scheduledMeetingPending } from "./scheduled-status";
+import { retryGuestJoin } from "./join-retry";
 import { recurringMeetingStatus, seriesCode, seriesJoinPath, seriesPollDelay, type SeriesStatus } from "./series-status";
 import { companySlug, routeBranding, seriesBranding } from "./team-branding";
 import { BrandingEditor } from "./branding";
@@ -65,6 +66,11 @@ import {
 } from "./device-select";
 import { Chat } from "./chat";
 import { ChatUnread } from "./chat-state";
+import {
+  Scheduling,
+  schedulingRoute,
+  scrubOrganizerFragment,
+} from "./scheduling";
 import { Whiteboard } from "./whiteboard";
 import { type Viewport } from "./whiteboard-state";
 import { SpeakingBadge } from "./speaking-badge";
@@ -297,6 +303,7 @@ function App() {
   }, [branding, installation, company]);
   useEffect(() => {
     const changed = () => {
+      scrubOrganizerFragment();
       setBrandRefresh("");
       setRoute({ path: location.pathname });
     };
@@ -348,6 +355,17 @@ function App() {
         key={recordings[1]}
         code={decodeURIComponent(recordings[1])}
         config={config}
+      />
+    );
+  else if (config.edition === "self-hosted" && schedulingRoute(path))
+    view = (
+      <Scheduling
+        path={path}
+        config={config}
+        navigate={navigate}
+        onBack={() =>
+          navigate(new URL("/", config.portalOrigin || location.origin).href)
+        }
       />
     );
   else if (room)
@@ -518,6 +536,15 @@ function Home({
     try {
       const url = new URL(code);
       if (url.origin !== new URL(meetingOrigin).origin) throw new Error();
+      const scheduled =
+        config.edition === "self-hosted"
+          ? schedulingRoute(url.pathname)
+          : undefined;
+      if (destination === "join" && scheduled?.kind === "scheduled") {
+        navigate(new URL(url.pathname, meetingOrigin).href);
+        return;
+      }
+      if (scheduled) throw new Error();
       const recurringCode = config.edition === "hosted" && destination === "join" ? seriesCode(url.pathname) : undefined;
       if (recurringCode) { navigate(new URL(`/series/${recurringCode}`, meetingOrigin).href); return; }
       code = url.pathname.split("/").filter(Boolean).at(-1) ?? "";
@@ -686,6 +713,11 @@ function Home({
                     <p>Set access and meeting type.</p>
                   </div>
                 </div>
+                <div className="schedule-entry-action">
+                  <Button type="button" onClick={() => navigate("/schedule")}>
+                    Schedule meeting
+                  </Button>
+                </div>
                 <form onSubmit={create} className="form-stack">
                   <div className="mode-picker" aria-label="Meeting type">
                     <button
@@ -718,7 +750,7 @@ function Home({
                       name="title"
                       placeholder="e.g. Product review"
                       required
-                      maxLength={120}
+                      maxLength={80}
                     />
                   </Field>
                   <div className="form-row">
@@ -736,7 +768,7 @@ function Home({
                         name="password"
                         type="password"
                         required
-                        maxLength={128}
+                        maxLength={256}
                         autoComplete="new-password"
                       />
                     </Field>
@@ -1125,21 +1157,74 @@ function Prejoin({
 } & InputDeviceProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [retryStatus, setRetryStatus] = useState("");
+  const [retryUntil, setRetryUntil] = useState(0);
+  const [now, setNow] = useState(Date.now);
+  const joining = useRef<AbortController | undefined>(undefined);
+  function cancelJoin() {
+    joining.current?.abort();
+    joining.current = undefined;
+    setBusy(false);
+    setRetryStatus("");
+  }
+  useEffect(() => {
+    setBusy(false);
+    setRetryStatus("");
+    setError("");
+    setRetryUntil(0);
+    window.addEventListener("popstate", cancelJoin);
+    return () => {
+      window.removeEventListener("popstate", cancelJoin);
+      joining.current?.abort();
+      joining.current = undefined;
+    };
+  }, [code]);
+  useEffect(() => {
+    if (retryUntil <= Date.now()) return;
+    const timer = setInterval(() => {
+      const time = Date.now();
+      setNow(time);
+      if (time >= retryUntil) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [retryUntil]);
+  const retrySeconds = Math.max(0, Math.ceil((retryUntil - now) / 1000));
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (joining.current || retryUntil > Date.now()) return;
+    const controller = new AbortController();
+    joining.current = controller;
     setBusy(true);
     setError("");
+    setRetryStatus("");
+    setRetryUntil(0);
     const data = new FormData(event.currentTarget);
+    const body = { name: data.get("name"), password: data.get("password") };
     try {
-      await api(meetingPath(code, "/join"), {
-        name: data.get("name"),
-        password: data.get("password"),
-      });
-      onJoin();
+      await retryGuestJoin(
+        (signal) => api(meetingPath(code, "/join"), body, undefined, signal),
+        {
+          signal: controller.signal,
+          onRetry: ({ delayMs, attempt, attempts }) => setRetryStatus(
+            `Join requests are busy. Retrying in ${Math.ceil(delayMs / 1000)} seconds (${attempt} of ${attempts}).`,
+          ),
+        },
+      );
+      if (!controller.signal.aborted) onJoin();
     } catch (e) {
+      if (controller.signal.aborted) return;
       setError(messageOf(e));
+      if (e instanceof ApiError && e.status === 429 && e.retryAfterMs) {
+        const time = Date.now();
+        setNow(time);
+        setRetryUntil(time + e.retryAfterMs);
+      }
     } finally {
-      setBusy(false);
+      if (joining.current === controller) {
+        joining.current = undefined;
+        setBusy(false);
+        setRetryStatus("");
+      }
     }
   }
   return (
@@ -1165,7 +1250,7 @@ function Prejoin({
           <p className="eyebrow">JOIN MEETING</p>
           <h1>Enter the waiting room</h1>
           <p className="code-text">{code}</p>
-          <form onSubmit={submit} className="form-stack">
+          <form onSubmit={submit} onChange={cancelJoin} className="form-stack">
             <Field label="Display name">
               <input
                 name="name"
@@ -1181,18 +1266,25 @@ function Prejoin({
                 type="password"
                 autoComplete="current-password"
                 required
-                maxLength={128}
+                maxLength={256}
               />
             </Field>
             {error && <Notice>{error}</Notice>}
+            {retryStatus && <Notice kind="info">{retryStatus}</Notice>}
+            {retrySeconds > 0 && (
+              <Notice kind="info">Retry available in {retrySeconds} seconds.</Notice>
+            )}
             <Button
               type="submit"
               className="primary full-width"
-              disabled={busy}
+              disabled={busy || retrySeconds > 0}
             >
-              {busy ? "Joining…" : "Request to join"}
+              {busy ? "Joining…" : error ? "Retry join" : "Request to join"}
               <Icon name="arrow" size={17} />
             </Button>
+            {busy && (
+              <Button type="button" onClick={cancelJoin}>Cancel join request</Button>
+            )}
           </form>
         </section>
       </div>

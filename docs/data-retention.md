@@ -1,5 +1,7 @@
 # Meeting data retention
 
+Schedule records and organizer access expire 30 days after the scheduled end. Cleanup skips an active meeting. This schedule policy runs independently of meeting content retention.
+
 Meeting content retention is disabled by default. Operators choose the period before enabling deletion:
 
 - `MEETING_DATA_RETENTION_DAYS`: whole days after the meeting ended. `0` leaves the period unset.

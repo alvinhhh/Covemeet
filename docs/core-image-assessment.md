@@ -1,5 +1,13 @@
 # Core image vulnerability assessment
 
+## Current image
+
+The [CI check](../scripts/ci-image-security.sh) requires Linux/amd64, the unprivileged `node` user, the API entrypoint, reviewed application sources and exact hashes of Node, libc, libstdc++ and zlib before applying the [18 OpenVEX statements](../security/core-image.vex.json). The Node 24.22.1 binary must match `e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb`. A mismatch runs the scan without those exceptions.
+
+Scheduling uses the existing database, password hashing and session APIs. Readiness adds a bounded HTTP request to the configured meeting server and a database probe. The updated JavaScript dependency locks and these changes introduce no new native imports or process execution in the API. The source binding covers the server, packages, tests, build recipe and dependency locks. External backup tools and the phone fixture run outside that service.
+
+## Original assessment
+
 This assessment covers the Linux/amd64 core API image built from source revision `74dd2795b0d818e47b8b748d748d17ff13f0cfa0`. The inspected image ID is `sha256:2829a6c6369a6466529a1ceaf629140f081c64e571444871fd13ea988971f86f`. Its configured user is `node`; its command starts `apps/api/dist/index.js`. It is not an assessment of the phone worker, Egress, a shell session in the image, or arbitrary future native modules.
 
 Source revision `dba5ee2c2a90ca3b925936d5a56da0c502cb14d2` adds a state-polling cache and focused tests. It changes no imports, native dependencies, Dockerfile, package lock, user, or entrypoint, and introduces no calls to the affected native paths or privileged tools listed below. Its reviewed source fingerprint is `17c22233aff38accd170c672e725f7e0ae3faba85d9e599a4da1ffa7315856d4`. CI applies these decisions to an image built from that source only if the exact runtime binaries and image configuration below also match; the prior image ID is the native inspection corpus, not an assertion about the new image ID.
@@ -15,7 +23,7 @@ The four relevant inspected binaries have these SHA-256 hashes:
 | `libstdc++.so.6` | `972bb2a18b71140dab0240f8a1f68ab3fb1d56bcd4c4f824a91b70888faf5a00` |
 | `libz.so.1` | `85590dd58edf5445e18bc7193e5ebc01ac5841f1ae187e97705a662e90c6421e` |
 
-The [OpenVEX file](../security/core-image.vex.json) records 14 `not_affected` decisions for this configured core service. These decisions do not say the packages are patched.
+The original review recorded 14 `not_affected` decisions for the configured service. Four later statements cover locale catalogs and SQLite interfaces unused by the API. The decisions describe which code paths the service uses. They do not indicate that the packages have been patched.
 
 | Advisory | Affected path and evidence in this image | Decision |
 | --- | --- | --- |

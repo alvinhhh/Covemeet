@@ -50,9 +50,9 @@ test("image scan retains every result, fails on findings/errors and verifies the
 test("reviewed source fingerprints match the declared file sets", () => {
   const repo = fileURLToPath(new URL("..", import.meta.url));
   for (const [files, expected] of [
-    [".dockerignore Dockerfile package.json package-lock.json apps/api packages", "506a12ca150311d34f0022b60dc31ceebcb580b558c6439e87426a0c270ab9ce"],
+    [".dockerignore Dockerfile package.json package-lock.json apps/api packages", "465527b2f7580db385728c7f976f55baafe005a5292066d42cdd5ae818c7c136"],
     [".dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml", "09544f2da8f2be7875acfe1f38c9e368c69bc5cab47b7e436e1e692d4b31f35f"],
-    [".dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml", "4dd014d6b3e1511dc416d62fbb1ee7fc069f3c2f1766f5ee039627a8fa174d5e"],
+    [".dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml", "8591910868cbff712bbe5ac6e23de39168f01ade606f76f5e538e3bd07281ac7"],
   ]) {
     const digest = spawnSync("bash", ["-c",
       `git ls-files -z -- ${files} | xargs -0 sha256sum | sha256sum`],
@@ -193,7 +193,7 @@ esac`,
   const env = {
     ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_GRYPE: path.join(bin, "grype"),
     SCAN_LOG: log,
-    SOURCE_DIGEST: "506a12ca150311d34f0022b60dc31ceebcb580b558c6439e87426a0c270ab9ce",
+    SOURCE_DIGEST: "465527b2f7580db385728c7f976f55baafe005a5292066d42cdd5ae818c7c136",
   };
   const run = (extra = {}, target = "core=covemeet-core:generation-test") => spawnSync("bash", [script, target],
     { cwd: root, env: { ...env, ...extra }, encoding: "utf8" });
@@ -219,7 +219,7 @@ esac`,
 
   for (const [name, digest] of [
     ["sip", "09544f2da8f2be7875acfe1f38c9e368c69bc5cab47b7e436e1e692d4b31f35f"],
-    ["asterisk", "4dd014d6b3e1511dc416d62fbb1ee7fc069f3c2f1766f5ee039627a8fa174d5e"],
+    ["asterisk", "8591910868cbff712bbe5ac6e23de39168f01ade606f76f5e538e3bd07281ac7"],
   ]) {
     const result = run({ KIND: name, SOURCE_DIGEST: digest }, `${name}=covemeet-${name}:local`);
     assert.equal(result.status, 0, result.stderr);
@@ -238,7 +238,7 @@ esac`,
   const diagnosticPath = path.join(root, "security-results/images/asterisk.vex-gate.tsv");
   const diagnosticRows = async () => new Map((await readFile(diagnosticPath, "utf8")).trim().split("\n").slice(1)
     .map(line => { const [name, expected, actual, passed] = line.split("\t"); return [name, { expected, actual, passed }]; }));
-  const asteriskEnv = { KIND: "asterisk", SOURCE_DIGEST: "4dd014d6b3e1511dc416d62fbb1ee7fc069f3c2f1766f5ee039627a8fa174d5e" };
+  const asteriskEnv = { KIND: "asterisk", SOURCE_DIGEST: "8591910868cbff712bbe5ac6e23de39168f01ade606f76f5e538e3bd07281ac7" };
   assert.equal(run(asteriskEnv, "asterisk=covemeet-asterisk:local").status, 0);
   const validRows = await diagnosticRows();
   assert.equal(validRows.get("module-count").actual, "304");

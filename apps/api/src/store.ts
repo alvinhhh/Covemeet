@@ -1,3 +1,4 @@
+import type { Schedule, ScheduleChange } from "./schedules.js";
 import { fenceParticipantMedia } from "./media-identity.js";
 import { clearStaleSpotlights } from "./spotlight.js";
 import { clearStaleReactions, type Reaction } from "./reactions.js";
@@ -212,6 +213,7 @@ export type Meeting = {
     attempts: number;
   };
   meetingMeter?: MeetingMeter;
+  scheduleId?: string;
   hostReentryRevision?: number;
   hostReentry?: {
     requestId: string;
@@ -428,6 +430,18 @@ export type RetentionBatch = {
   nextAfter: string | null;
 };
 export interface Store {
+  ready(signal: AbortSignal): Promise<void>;
+  createSchedule(schedule: Schedule): Promise<void>;
+  getSchedule(id: string): Promise<Schedule | null>;
+  expireSchedules(cutoff: number, after?: string): Promise<{ removed: number; nextAfter: string | null }>;
+  withSchedule<T>(
+    id: string,
+    change: (
+      schedule: Schedule,
+      meeting: Meeting | null,
+    ) => ScheduleChange<T> | Promise<ScheduleChange<T>>,
+  ): Promise<T>;
+
   retainEndedMeetings(
     cutoff: number,
     dryRun: boolean,
@@ -977,7 +991,44 @@ export class PgStore implements Store {
     // through their own promise without exposing those details in a pool log.
     this.pool.on("error", () => {});
   }
+  async ready(signal: AbortSignal) {
+    signal.throwIfAborted();
+    const client = await this.pool.connect();
+    let released = false;
+    let connectionFailed = false;
+    const onError = () => {
+      connectionFailed = true;
+    };
+    client.on("error", onError);
+    const release = (destroy = false) => {
+      if (released) return;
+      released = true;
+      client.release(destroy);
+    };
+    const abort = () => release(true);
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      signal.throwIfAborted();
+      await client.query("SELECT 1");
+      signal.throwIfAborted();
+      if (connectionFailed) throw new Error("Database readiness failed");
+    } catch (error) {
+      release(true);
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", abort);
+      release(connectionFailed);
+      client.removeListener("error", onError);
+    }
+  }
   async init() {
+    // No foreign key: meeting retention must not erase a still-valid invitation.
+    await this.pool.query(
+      "CREATE TABLE IF NOT EXISTS schedules(id text PRIMARY KEY, data jsonb NOT NULL)",
+    );
+    await this.pool.query(
+      "CREATE INDEX IF NOT EXISTS schedules_end ON schedules (((data->>'endsAt')::bigint))",
+    );
     await this.pool.query(
       `CREATE TABLE IF NOT EXISTS settings(id text PRIMARY KEY,data jsonb NOT NULL); CREATE TABLE IF NOT EXISTS assets(id text PRIMARY KEY,mime text NOT NULL,data text NOT NULL); CREATE TABLE IF NOT EXISTS meetings(code text PRIMARY KEY,room text UNIQUE NOT NULL,data jsonb NOT NULL); CREATE TABLE IF NOT EXISTS audit_events(id bigserial PRIMARY KEY,meeting_code text NOT NULL,actor text NOT NULL,action text NOT NULL,target text,created_at timestamptz NOT NULL DEFAULT now());`,
     );
@@ -1306,7 +1357,8 @@ export class PgStore implements Store {
     billingOwnerId?: string,
     client?: pg.PoolClient,
   ): Promise<T> {
-    const c = client ?? (await this.pool.connect());
+    const checkout = client ? undefined : await this.checkoutClient();
+    const c = client ?? checkout!.client;
     try {
       await c.query("BEGIN");
       if (billingOwnerId)
@@ -1323,7 +1375,7 @@ export class PgStore implements Store {
       await c.query("ROLLBACK").catch(() => {});
       throw error;
     } finally {
-      if (!client) c.release();
+      checkout?.release();
     }
   }
   async setHostedEntitlement(raw: HostedEntitlement) {
@@ -1915,6 +1967,128 @@ export class PgStore implements Store {
       [id, mime, data],
     );
   }
+  async createSchedule(schedule: Schedule) {
+    await this.pool.query("INSERT INTO schedules(id,data) VALUES($1,$2)", [
+      schedule.id,
+      JSON.stringify(schedule),
+    ]);
+  }
+  async getSchedule(id: string): Promise<Schedule | null> {
+    return (
+      (await this.pool.query("SELECT data FROM schedules WHERE id=$1", [id]))
+        .rows[0]?.data ?? null
+    );
+  }
+  async expireSchedules(cutoff: number, after = "") {
+    const checkout = await this.checkoutClient();
+    const client = checkout.client;
+    try {
+      await client.query("BEGIN");
+      const rows = (
+        await client.query(
+          "SELECT id,data FROM schedules WHERE (data->>'endsAt')::bigint<=$1 AND id>$2 ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED",
+          [cutoff, after],
+        )
+      ).rows;
+      let removed = 0;
+      for (const row of rows) {
+        const s = row.data as Schedule;
+        const m = s.meetingCode
+          ? ((
+              await client.query(
+                "SELECT data FROM meetings WHERE code=$1 FOR UPDATE",
+                [s.meetingCode],
+              )
+            ).rows[0]?.data as Meeting | undefined)
+          : undefined;
+        if (
+          s.status === "started" &&
+          m &&
+          m.lifecycle &&
+          !m.retentionPurgedAt &&
+          meetingAllowed(m)
+        )
+          continue;
+        if (s.status === "started" && m && !m.lifecycle && !m.ended) {
+          endMeeting(m);
+          m.revision++;
+          await client.query("UPDATE meetings SET data=$2 WHERE code=$1", [m.code, JSON.stringify(m)]);
+        }
+        await client.query("DELETE FROM schedules WHERE id=$1", [s.id]);
+        removed++;
+      }
+      await client.query("COMMIT");
+      return { removed, nextAfter: rows.length === 100 ? rows.at(-1)!.id as string : null };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      checkout.release();
+    }
+  }
+  async withSchedule<T>(
+    id: string,
+    change: (
+      schedule: Schedule,
+      meeting: Meeting | null,
+    ) => ScheduleChange<T> | Promise<ScheduleChange<T>>,
+  ): Promise<T> {
+    const checkout = await this.checkoutClient();
+    const client = checkout.client;
+    try {
+      await client.query("BEGIN");
+      const schedule = (
+        await client.query(
+          "SELECT data FROM schedules WHERE id=$1 FOR UPDATE",
+          [id],
+        )
+      ).rows[0]?.data as Schedule | undefined;
+      if (!schedule) throw new HttpError(404, "Schedule unavailable");
+      const originalCode = schedule.meetingCode;
+      const meeting = originalCode
+        ? (((
+            await client.query(
+              "SELECT data FROM meetings WHERE code=$1 FOR UPDATE",
+              [originalCode],
+            )
+          ).rows[0]?.data as Meeting | undefined) ?? null)
+        : null;
+      const originalMeeting = JSON.stringify(meeting);
+      const result = await change(schedule, meeting);
+      if (result.createMeeting) {
+        const created = result.createMeeting;
+        if (
+          originalCode ||
+          schedule.meetingCode !== created.code ||
+          created.scheduleId !== id
+        )
+          throw new Error("Invalid scheduled meeting binding");
+        await client.query(
+          "INSERT INTO meetings(code,room,data) VALUES($1,$2,$3)",
+          [created.code, created.room, JSON.stringify(created)],
+        );
+      } else if (schedule.meetingCode !== originalCode)
+        throw new Error("Scheduled meeting binding cannot be replaced");
+      if (meeting && JSON.stringify(meeting) !== originalMeeting) {
+        meeting.revision++;
+        await client.query("UPDATE meetings SET data=$2 WHERE code=$1", [
+          meeting.code,
+          JSON.stringify(meeting),
+        ]);
+      }
+      await client.query("UPDATE schedules SET data=$2 WHERE id=$1", [
+        id,
+        JSON.stringify(schedule),
+      ]);
+      await client.query("COMMIT");
+      return result.value;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      checkout.release();
+    }
+  }
   async create(m: Meeting) {
     await this.pool.query(
       "INSERT INTO meetings(code,room,data) VALUES($1,$2,$3)",
@@ -2121,7 +2295,8 @@ export class PgStore implements Store {
   private async phoneTransaction<T>(
     fn: (client: pg.PoolClient) => Promise<T>,
   ): Promise<T> {
-    const c = await this.pool.connect();
+    const checkout = await this.checkoutClient();
+    const c = checkout.client;
     try {
       await c.query("BEGIN");
       await c.query("SELECT pg_advisory_xact_lock(704621938)");
@@ -2129,10 +2304,10 @@ export class PgStore implements Store {
       await c.query("COMMIT");
       return value;
     } catch (error) {
-      await c.query("ROLLBACK");
+      await c.query("ROLLBACK").catch(() => {});
       throw error;
     } finally {
-      c.release();
+      checkout.release();
     }
   }
   private async lockPhoneDialog(
@@ -2457,15 +2632,31 @@ export class PgStore implements Store {
       (r) => r.data,
     );
   }
+  private async checkoutClient() {
+    const client = await this.pool.connect();
+    let failed = false;
+    const onError = () => { failed = true; };
+    // A checked-out client may disconnect while an async callback is between
+    // queries. Keep its error event handled until it returns to the pool.
+    client.on("error", onError);
+    return {
+      client,
+      release() {
+        client.removeListener("error", onError);
+        client.release(failed);
+      },
+    };
+  }
   async change<T>(
     code: string,
     fn: (m: Meeting) => Promise<T> | T,
   ): Promise<T> {
-    const c = await this.pool.connect();
+    const checkout = await this.checkoutClient();
+    const c = checkout.client;
     try {
       return await this.changeWithClient(c, code, fn);
     } finally {
-      c.release();
+      checkout.release();
     }
   }
   private async changeWithClient<T>(
@@ -2503,7 +2694,8 @@ export class PgStore implements Store {
     after: number,
     authorize: (m: Meeting) => WhiteboardAccess,
   ): Promise<WhiteboardPage> {
-    const c = await this.pool.connect();
+    const checkout = await this.checkoutClient();
+    const c = checkout.client;
     try {
       await c.query("BEGIN");
       const m = (
@@ -2541,7 +2733,7 @@ export class PgStore implements Store {
       await c.query("ROLLBACK").catch(() => {});
       throw error;
     } finally {
-      c.release();
+      checkout.release();
     }
   }
   async writeWhiteboard(
@@ -2549,7 +2741,8 @@ export class PgStore implements Store {
     input: WhiteboardInput,
     authorize: (m: Meeting) => WhiteboardAccess,
   ): Promise<WhiteboardEvent> {
-    const c = await this.pool.connect();
+    const checkout = await this.checkoutClient();
+    const c = checkout.client;
     try {
       await c.query("BEGIN");
       const m = (
@@ -2642,11 +2835,12 @@ export class PgStore implements Store {
       await c.query("ROLLBACK").catch(() => {});
       throw error;
     } finally {
-      c.release();
+      checkout.release();
     }
   }
   async purgeWhiteboard(code: string): Promise<void> {
-    const c = await this.pool.connect();
+    const checkout = await this.checkoutClient();
+    const c = checkout.client;
     try {
       await c.query("BEGIN");
       const m = (
@@ -2664,7 +2858,7 @@ export class PgStore implements Store {
       await c.query("ROLLBACK").catch(() => {});
       throw error;
     } finally {
-      c.release();
+      checkout.release();
     }
   }
   private async recordingUsage<T>(
@@ -2784,6 +2978,9 @@ export class PgStore implements Store {
 }
 // Test adapter only; production always uses PostgreSQL transactions.
 export class MemoryStore implements Store {
+  async ready(signal: AbortSignal) {
+    signal.throwIfAborted();
+  }
   hostedAuthorities = new Map<string, HostedAuthority>();
   hostedErasures = new Map<string, { version: number; erased: boolean }>();
   hostedEntitlements = new Map<string, HostedEntitlement>();
@@ -3359,6 +3556,78 @@ export class MemoryStore implements Store {
   }
   data = new Map<string, Meeting>();
   private chain = Promise.resolve();
+  schedules = new Map<string, Schedule>();
+  async createSchedule(schedule: Schedule) {
+    return this.serialize(async () => {
+      if (this.schedules.has(schedule.id))
+        throw new Error("Duplicate schedule");
+      this.schedules.set(schedule.id, structuredClone(schedule));
+    });
+  }
+  async getSchedule(id: string): Promise<Schedule | null> {
+    return structuredClone(this.schedules.get(id) ?? null);
+  }
+  async expireSchedules(cutoff: number, after = "") {
+    return this.serialize(async () => {
+      let removed = 0;
+      const rows = [...this.schedules.values()]
+        .filter((s) => s.endsAt <= cutoff && s.id > after)
+        .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+        .slice(0, 100);
+      for (const s of rows) {
+        const m = s.meetingCode ? this.data.get(s.meetingCode) : undefined;
+        if (
+          s.status === "started" &&
+          m &&
+          m.lifecycle &&
+          !m.retentionPurgedAt &&
+          meetingAllowed(m)
+        )
+          continue;
+        if (s.status === "started" && m && !m.lifecycle && !m.ended) {
+          endMeeting(m);
+          m.revision++;
+        }
+        this.schedules.delete(s.id);
+        removed++;
+      }
+      return { removed, nextAfter: rows.length === 100 ? rows.at(-1)!.id : null };
+    });
+  }
+  async withSchedule<T>(
+    id: string,
+    change: (
+      schedule: Schedule,
+      meeting: Meeting | null,
+    ) => ScheduleChange<T> | Promise<ScheduleChange<T>>,
+  ): Promise<T> {
+    return this.serialize(async () => {
+      const schedule = await this.getSchedule(id);
+      if (!schedule) throw new HttpError(404, "Schedule unavailable");
+      const originalCode = schedule.meetingCode;
+      const meeting = originalCode ? await this.get(originalCode) : null;
+      const originalMeeting = JSON.stringify(meeting);
+      const result = await change(schedule, meeting);
+      if (result.createMeeting) {
+        const created = result.createMeeting;
+        if (
+          originalCode ||
+          schedule.meetingCode !== created.code ||
+          created.scheduleId !== id ||
+          this.data.has(created.code)
+        )
+          throw new Error("Invalid scheduled meeting binding");
+        this.data.set(created.code, structuredClone(created));
+      } else if (schedule.meetingCode !== originalCode)
+        throw new Error("Scheduled meeting binding cannot be replaced");
+      if (meeting && JSON.stringify(meeting) !== originalMeeting) {
+        meeting.revision++;
+        this.data.set(meeting.code, structuredClone(meeting));
+      }
+      this.schedules.set(id, structuredClone(schedule));
+      return result.value;
+    });
+  }
   async create(m: Meeting) {
     if (this.data.has(m.code)) throw new Error("duplicate");
     this.data.set(m.code, structuredClone(m));

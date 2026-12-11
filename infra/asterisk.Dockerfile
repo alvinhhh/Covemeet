@@ -25,7 +25,7 @@ RUN patch --batch --fuzz=0 -p1 < /build/inbound-tls.patch
 RUN ./configure --with-pjproject-bundled --with-jansson --with-ssl --with-srtp --without-dahdi --without-pri \
     && make menuselect.makeopts \
     && menuselect/menuselect --disable BUILD_NATIVE --disable-category MENUSELECT_CORE_SOUNDS --disable-category MENUSELECT_MOH --disable-category MENUSELECT_EXTRA_SOUNDS menuselect.makeopts \
-    && make -j4 && make install DESTDIR=/staging
+    && make -j4 NOISY_BUILD=yes && make install DESTDIR=/staging
 COPY infra/asterisk/prompts.sh /build/prompts.sh
 RUN sh /build/prompts.sh /staging/var/lib/asterisk/sounds/en
 

@@ -1,6 +1,24 @@
-# Initial API contract
+# API contract
 
 Same-origin `/api`, JSON. Mutation calls send `Content-Type: application/json` and `X-Requested-With: MeetingPlatform` (the stable protocol marker). The recording attachment route also accepts a native form POST as described below. Cookie-backed HTTP-only sessions. Errors `{error: string}`. All GETs no-store. No client-supplied tenant. Single installation/tenant for this first implementation.
+
+## Health
+
+- `GET /api/health` returns `{ok:true}` while the process is serving requests.
+- `GET /api/ready` reports `{ok,checks:{database,meetingServer}}`. Each check is `ok` or `unavailable`. HTTP 503 removes an unhealthy instance from rotation. Requests share a two-second probe deadline and results are cached for one second.
+
+## Scheduled meetings
+
+- `POST /api/schedules` takes `{title,hostName,mode,password,startsAt,endsAt,timeZone,creationKey?}` and returns `{schedule,organizerUrl}`. Use an IANA time zone and ISO dates with the offset for that zone. The start must be within 365 days, the end must be in the future and the window can last up to 24 hours.
+- `GET /api/schedules/:id` gives guests the schedule and the live guest URL once started. `GET /api/schedules/:id/calendar.ics` downloads the invitation. Neither includes the meeting password or organizer capability.
+- On the portal, exchange the organizer URL fragment at `POST /api/schedules/:id/organizer-session` with `{capability}` for an HTTP-only cookie scoped to the schedule. Clear the fragment. `GET /api/schedules/:id/organizer` returns management state.
+- `PATCH /api/schedules/:id` takes the title, host name, mode, dates, time zone, `expectedRevision` and an optional new password. `POST /api/schedules/:id/cancel` takes `{expectedRevision}`. Refresh the schedule on a revision conflict.
+- `POST /api/schedules/:id/start` and `POST /api/schedules/:id/host-entry` take `{expectedRevision,requestId}`. Reuse the UUID only to retry the same action. Exchange the one-use host link on the meeting origin. Starting creates the meeting once. A new host entry replaces the previous ticket.
+- `POST /api/admin/schedules/:id/recover` with administrator authentication and `{}` rotates the organizer link and invalidates existing organizer sessions and unused host tickets.
+
+## Meetings
+
+The join endpoint can return HTTP 429 during a burst of password checks. Honor `Retry-After` when supplied. Use bounded, staggered retries and stop on room lock, invalid credentials or user cancellation.
 
 - `GET /api/config` → `{edition:'hosted'|'self-hosted',brandName,recordingAvailable,mediaAvailable,creationRequiresKey}`.
 - `POST /api/meetings` body `{title,hostName,password,mode:'meeting'|'webinar',customCode?,creationKey?}` → `{code,hostToken,guestUrl}`. Never persist plaintext hostToken in local storage. Navigate `/host/CODE#TOKEN` and immediately exchange/clear fragment.
