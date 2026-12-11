@@ -1,6 +1,90 @@
 # Deployment
 
-For an isolated local installation with separate HTTPS portal/meeting origins and private raw signaling, use [the local HTTPS workflow](local-https.md). Its own Compose project can run beside the development setup below. Track outstanding production work in [the requirements ledger](requirements-ledger.md).
+## Single-server installation
+
+Use a fresh checkout on a Linux host with Docker Engine, Compose v2.24.4 or newer, Node.js 22.12 or newer, and OpenSSL 3. The stack runs one API, one LiveKit server, PostgreSQL, Redis and Caddy. Plan downtime for host upgrades. Use the [local HTTPS guide](local-https.md) for a test installation on your laptop.
+
+### DNS and ports
+
+Point the meeting name at the server's public IPv4 address. To put the Control Panel on a separate domain, point a second name at the same server and pass `--portal https://control.example.org` during setup. Leave it out to use one name. Publish an IPv6 record only if that path also works.
+
+| Destination | Ports | Purpose |
+| --- | --- | --- |
+| Web and media address | TCP 80 and 443, UDP 443 | Certificate issuance, HTTPS, WebSockets and HTTP/3 |
+| Web and media address | UDP 7882, TCP 7881 | Direct meeting media and TCP fallback |
+| Web and media address with TURN | UDP 3478 | TURN/UDP |
+| Second address with TURN | TCP 443 | TURN/TLS |
+
+Forward the same ports through any NAT. Keep the raw LiveKit listener (7880), database (5432), Redis (6379) and API (4100) private. Verify the published ports at the perimeter as well as on the host.
+
+### Install
+
+Replace the example domain and address. Use the public address clients can reach for `--media-ip`. Run from the repository root.
+
+```sh
+git clone https://github.com/alvinhhh/Covemeet.git
+cd Covemeet
+node scripts/bootstrap.mjs --production --site https://meet.example.org --media-ip 203.0.113.12
+```
+
+The script creates a private `.env`, a LiveKit configuration and a PostgreSQL certificate valid for two years. Keep an encrypted copy of `.env` separate from your backups. The `CREATION_KEY` lets operators create and recover meetings and change branding. Anyone with Docker administrator access can read the service credentials.
+
+Use this shell function for the remaining commands. Include the same Compose files on every start, stop and upgrade.
+
+```sh
+covemeet_compose() {
+  docker compose --env-file .env -f infra/compose.production.yaml -f infra/compose.edge.yaml "$@"
+}
+covemeet_compose config --quiet
+covemeet_compose pull postgres redis edge
+covemeet_compose build app livekit
+covemeet_compose up -d --no-build --pull never --wait
+covemeet_compose ps
+curl --fail --show-error https://meet.example.org/api/ready
+```
+
+Allow time for Caddy to issue the first certificate. If HTTPS fails, check DNS, the firewall and `covemeet_compose logs --tail=50 edge`. Open the Control Panel and start a meeting with the creation key. Join from a different network, exchange camera video and audio, then test screen sharing and rejoining. A passing readiness check alone cannot verify client connectivity.
+
+To change settings, edit `.env`, run `node scripts/bootstrap.mjs --production` and recreate the affected containers after draining meetings. If you change domains, also update `CADDY_SITES` with the meeting origin first and the optional portal origin second, separated by a space inside double quotes. If the default ingress subnet conflicts with an existing network, set `EDGE_PREFIX` to an unused private prefix such as `172.29.240`. The app trusts only Caddy at the second address in that /29 subnet.
+
+### Restricted networks
+
+For clients that can only reach TCP 443, add a second local address and a separate DNS name for TURN/TLS. Supply a trusted full certificate chain and matching private key. Start with these entries in `.env` and replace the addresses with local interface addresses. On a NAT host, forward the two public IPs separately.
+
+```dotenv
+EDGE_BIND_IP=192.0.2.10
+TURN_BIND_IP=192.0.2.11
+TURN_DOMAIN=turn.example.org
+TURN_CERT_FILE=/etc/covemeet/turn/fullchain.pem
+TURN_KEY_FILE=/etc/covemeet/turn/privkey.pem
+```
+
+Run `node scripts/bootstrap.mjs --production`. Add `-f infra/compose.turn.yaml` before `"$@"` in the shell function. Validate with `covemeet_compose config --quiet` and start with the same `up` command. Renew the certificate before expiry and recreate LiveKit after renewal. Test a real client with direct media blocked. Check that the selected ICE candidate uses the relay and that both sides receive media. If the server is behind NAT, verify it can reach its own advertised media address.
+
+LiveKit advertises UDP on the [media node IP and TLS on the TURN hostname](https://github.com/livekit/livekit/blob/8d11efdfcd4220092b6ac7b8a21af28526da5a6b/pkg/service/roommanager.go#L980-L1001). See [LiveKit deployment](https://docs.livekit.io/transport/self-hosting/deployment/) and [firewall ports](https://docs.livekit.io/transport/self-hosting/ports-firewall/).
+
+### Existing reverse proxy
+
+Omit `infra/compose.edge.yaml` for a proxy already running on the same host. Route HTTPS and WebSocket upgrades to `127.0.0.1:4100`, including `/rtc`. Block `/api/internal/*`, replace incoming forwarding headers and set `TRUST_PROXY` to the exact source address the API sees. Incorrect proxy trust breaks IP limits and meeting bans. Keep capability URLs, cookies, passwords and request bodies out of logs. See the [Caddy configuration](../infra/Caddyfile.example).
+
+### Health and maintenance
+
+- `/api/health` reports API liveness. `/api/ready` returns 200 when the database and authenticated meeting service respond, or 503 with the unavailable dependency. Watch join failures, packet loss, resource use, recording spool space and backup age separately.
+- Fresh installations give the app a non-superuser database role. Initializers only run on an empty volume. Migrate older installations through a [backup and restore](backups.md) into a separate project. Verify the restored data and keep the original volumes until cutover succeeds.
+- Keep a rollback copy of the previous source, images, configuration and a matching data snapshot. Drain meetings, stop the API and recorder, back up, then rebuild and start. Never run `down -v` on persistent data you need to keep.
+- Check the database certificate expiry with `openssl x509 -in runtime/postgres-tls/server.crt -noout -enddate`. To renew the generated pair, stop the stack without removing volumes, move the old `runtime/postgres-tls` directory to private storage, rerun bootstrap with `--production`, then recreate the database and app. Verify readiness before reopening. For operator-issued certificates, set all three `POSTGRES_TLS_*` paths in `.env`. The leaf certificate needs a DNS name of `postgres` and the key must stay private.
+- Validate capacity on your hardware with your intended camera count, network mix and recording load. Start with a low participant limit and raise it after testing. The optional phone gateway has a [separate setup](phone-sip-design.md).
+
+### Optional recording
+
+Leave `RECORDING_ENABLED=false` unless you operate a recorder. Configure SMTP with a verified sender and TLS, set `RECORDING_ENABLED=true` and configure [key ownership and storage](recording-storage.md). The Egress profile needs `SYS_ADMIN` for its browser sandbox. Review that privilege on a dedicated machine before enabling the profile. The shared raw spool is a 4 GiB tmpfs. Use disabled or encrypted swap, budget for worker memory as well as scratch space, and drain recording jobs before stopping services.
+
+```sh
+covemeet_compose --profile egress build egress
+covemeet_compose --profile egress up -d --no-build --pull never --wait
+```
+
+Opt a test meeting into recording and verify the host email. Record, stop, download and revoke a sample before using real data. The password controls the download, which produces a normal MP4. The link lasts 24 hours and requires the host session. Encrypted recordings have a separate seven-day retention period.
 
 ## Local development
 
@@ -21,7 +105,7 @@ Do not change the dev bindings to `0.0.0.0` to invite remote users. The local ra
 | `SITE_ORIGIN`                            | Exact browser origin; use `http://localhost:5173` for development and an HTTPS origin externally.                                    |
 | `PORTAL_ORIGIN`                          | Optional separate self-hosted portal origin. Omit it for a single-origin installation.                                               |
 | `SESSION_SECRET`                         | Random secret for session-related cryptography. Rotating it may invalidate active sessions.                                          |
-| `CREATION_KEY`                           | Server-controlled creation credential in hosted mode. Never embed it in a browser bundle.                                            |
+| `CREATION_KEY`                           | Operator credential for meeting creation, schedule recovery and branding. Keep it private.                                            |
 | `MEETING_PARTICIPANT_LIMIT`              | Self-hosted total meeting seats, including the host and waiting guests; defaults to 100, maximum 1,000.                              |
 | `WEBINAR_PARTICIPANT_LIMIT`              | Self-hosted total webinar seats; defaults to 1,010, with at most 1,000 viewers and ten stage members.                                |
 | `MEETING_DURATION_SECONDS`               | Self-hosted session length from first host entry; 0 is unlimited, otherwise up to 86,400 seconds.                                    |
@@ -46,7 +130,7 @@ docker compose --profile mail --profile egress up -d
 
 After confirming Egress is healthy, set `RECORDING_ENABLED=true` in `.env` and restart the API. Enable recording for an isolated test meeting, verify the host email using the message in Mailpit, then start and stop a silent synthetic video recording. Generate a download link, obtain its separate password from Mailpit, and test successful download, an incorrect password, expiration, and revocation. Enabling the profile alone does not enable recording in the product.
 
-The worker writes `/recordings/raw/<id>.mp4`. The API commits encrypted metadata, removes the raw spool, and only then makes the recording available. Restart recovery completes pending cleanup without requiring a raw file that may already have been removed. The thin `infra/egress.Dockerfile` derives from the pinned official image and remaps Egress's account and home ownership to the host UID/GID produced by bootstrap. Staging fixes both API and recorder to UID/GID 1000. This lets both access the same `0700` spool without opening it to other users. An encrypted development disk is required when testing this spool; use synthetic media. A raw spool file is plaintext until finalized. A crash can leave an unfinished file, so test cleanup and retention before using real recordings.
+The worker writes `/recordings/raw/<id>.mp4`. The API commits encrypted metadata, removes the raw spool, and only then makes the recording available. Restart recovery completes pending cleanup without requiring a raw file that may already have been removed. The thin `infra/egress.Dockerfile` derives from the pinned official image and remaps Egress's account and home ownership to the host UID/GID produced by bootstrap. The production profile fixes both API and recorder to UID/GID 1000. This lets both access the same `0700` spool without opening it to other users. An encrypted development disk is required when testing this spool; use synthetic media. A raw spool file is plaintext until finalized. A crash can leave an unfinished file, so test cleanup and retention before using real recordings.
 
 If starting a recorder fails after the remote job starts, the API attempts to stop it before writing recovery state. A missing job ID is recovered by matching both room and exact output path against Egress. Failed stop/list/database operations remain pending for retry and block a second recording. If the remote job cannot be found, or multiple jobs match, an operator must investigate the Egress state and spool; the API does not silently declare the recording failed or expose uncertain output. Alert on prolonged `starting`, `stopping`, or `encrypting` states.
 
@@ -56,45 +140,13 @@ The emailed password gates the application download. It is not the storage encry
 
 Issuing a link emails its password automatically to the verified host. The link is `/download/<meeting-code>#<token>`: the browser fragment is not sent in the initial HTTP request. The page submits token and password in the download request body after the server checks the matching host session, and the server searches only that meeting. Issuing a link extends the existing host session through the link expiry. This first version therefore requires the host's existing browser session; forwarding the link and password does not grant another browser host authority. Host account recovery and cross-device access remain future work. Do not log download request bodies.
 
-## Staging deployment
-
-`infra/compose.production.yaml` is a single-host staging template. It does not establish a high-availability service. Start with a private staging network and synthetic data.
-
-1. Set the real `SITE_ORIGIN=https://…` and reachable `LIVEKIT_NODE_IP` in a protected environment file. The browser signaling gateway uses `SITE_ORIGIN` with `wss://`. Supply SMTP credentials separately from source control.
-2. Render configuration with `node scripts/bootstrap.mjs --production`. Supply PostgreSQL TLS files as described below.
-3. Validate with `docker compose --env-file .env -f infra/compose.production.yaml config --quiet`.
-4. Review and build with `docker compose --env-file .env -f infra/compose.production.yaml build`.
-5. Configure the host TLS proxy from `infra/Caddyfile.example`, an explicit trusted-proxy policy, and firewall rules before starting external access.
-6. Complete every release gate in `security-controls.md`; keep recordings disabled until their separate gate passes.
-
-The app container listens internally on port 4100 and publishes only to host loopback. LiveKit signaling/API port 7880, PostgreSQL, and Redis have no host mapping. Only media ports 7881/TCP and 7882/UDP are public in the template. Open these at the perimeter only for the dedicated media host. Production clients need a real reachable media address and a TURN/TLS deployment for networks that block direct media. TURN is not included in this starter template. [LiveKit port requirements](https://docs.livekit.io/transport/self-hosting/ports-firewall/)
-
-The staging PostgreSQL service requires `POSTGRES_TLS_CERT_FILE`, `POSTGRES_TLS_KEY_FILE` and `POSTGRES_TLS_CA_FILE` as absolute host paths. The server certificate must include `postgres` in its DNS subject alternative names. Mount only the server key, server certificate chain and public CA certificate; keep the CA signing key elsewhere. The server key must be owned by the container's PostgreSQL user with mode `0600`, or root-owned with its PostgreSQL group and mode `0640`. Obtain the image's numeric group with `docker run --rm --entrypoint id postgres:17.11-alpine3.23 -g postgres`; do not make the private key world-readable. Existing database volumes remain intact. Replace/reload certificates before expiry and verify new connections.
-
-Production API and phone-administration connections require certificate-verified PostgreSQL TLS. `DATABASE_CA_FILE` is a path inside the application container; omit it to use the platform trust store. An explicit CA or `sslmode=verify-full` also enables TLS outside production. Other connection-string options are rejected so they cannot replace certificate verification. The staging database requires TLS 1.2 or later and rejects plaintext TCP clients. Its local socket is trusted only inside the database container; no socket is shared with the application. Run `node scripts/database-tls-test.mjs` to exercise an isolated PostgreSQL server with valid, untrusted and mismatched certificates and no-TLS refusal. This test uses its own temporary CA and never changes system trust.
-
-Forwarded client addresses must be accepted only from the exact trusted proxy, which must replace incoming forwarding headers. An overly broad proxy trust setting makes IP bans and rate limits bypassable. The public ingress must preserve WebSocket upgrades and route `/rtc` through the application gateway. Do not publish the LiveKit management APIs through a general reverse proxy.
-
-The HTTP/TLS proxy must avoid logging host fragments, tokens, passwords, or capability URLs. Do not add third-party scripts to host or download pages. Limit management access to an administrative network. Replace `.env` injection with a deployment secret manager before broader operation; Docker administrators can inspect container environment variables.
-
-Self-hosted operators may use a single origin or configure a separate `PORTAL_ORIGIN`. The closed hosted service requires `.com` for its portal/sign-in and `.io` for meetings; see that repository's dual-host proxy example. Never widen cookies with a `Domain` attribute to link the two sites. Keep portal and meeting sessions independent. A cross-origin host entry uses a one-use fragment capability that the meeting page exchanges and clears; guest entry does not carry host authority.
-
-## Release operations
-
-- Back up PostgreSQL (including branding/settings and uploaded brand images) and encrypted recordings, with the encryption key stored separately. Prove recovery in an isolated environment and record the recovery time.
-- Before upgrades, snapshot persistent state and test migration/rollback against a copy. Never run `docker compose down -v` against persistent data unless deletion is intended.
-- Drain rooms before replacing media nodes. A single-host stack cannot guarantee uninterrupted calls through host failure.
-- Monitor API error rate, join failures, gateway rejections, worker failures, spool space, CPU, memory, packet loss, and unexpected public ports. Redact participant identifiers where not needed.
-- Patch pinned images through reviewed changes and re-run security/media gates. Version tags are pinned here; deployment should resolve and retain image digests as part of release evidence.
-- Test 100-person meetings and 1,000-viewer webinars under representative media, browsers, phone callers, TURN usage, and failure conditions before selling those capacities. Phone/SIP is not implemented by these templates.
-
 ## Dependency pins
 
-Pins were checked against official upstream sources on 2026-10-04. They are selected versions, not a promise that no newer patch exists at deployment time.
+Build the application and meeting server from the same revision. Review dependency changes before each upgrade.
 
 | Component  | Pin                     | Source                                                             |
 | ---------- | ----------------------- | ------------------------------------------------------------------ |
-| Node.js    | `24.21.0-bookworm-slim` | [Official image](https://hub.docker.com/_/node)                    |
+| Node.js    | `24.22.1-trixie-slim` | [Official image](https://hub.docker.com/_/node)                    |
 | PostgreSQL | `17.11-alpine3.23`      | [Official image](https://hub.docker.com/_/postgres)                |
 | Redis      | `8.2.10-alpine3.22`     | [Official image](https://hub.docker.com/_/redis)                   |
 | LiveKit    | `v1.13.7`               | [Release](https://github.com/livekit/livekit/releases/tag/v1.13.7) |

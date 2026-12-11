@@ -39,12 +39,28 @@ Pull the pinned fixture dependencies, build the current source and use its exact
 npm run build
 docker pull postgres:17.11-alpine3.23
 docker build -f infra/livekit.Dockerfile -t covemeet-livekit:local .
-docker build -t covemeet-core:local .
-MEDIA_GENERATION_IMAGE="$(docker image inspect covemeet-core:local --format '{{.Id}}')" \
+docker build -t covemeet-core:generation-test .
+docker build --target media-generation-test -t covemeet-core:media-generation-test .
+MEDIA_GENERATION_API_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
+MEDIA_GENERATION_IMAGE="$(docker image inspect covemeet-core:media-generation-test --format '{{.Id}}')" \
   node scripts/media-generation-test.mjs --execute-reviewed-fixture
 ```
 
-The test uses an internal Docker network with no published ports. It mounts the matching compiled phone gateway adapter and writes `test-results/media-generation/media-generation.json`. It does not restart the local installation. If teardown cannot be confirmed, `runtime/media-generation-test/owner.json` retains the exact project and image alongside its private configuration; recover that project before running again. Run this test separately from other media, phone or recording jobs on a laptop.
+The test uses an internal Docker network with no published ports. The fixture target adds the compiled phone gateway adapter to the runtime image. The test writes `test-results/media-generation/media-generation.json`. It does not restart the local installation. If teardown cannot be confirmed, `runtime/media-generation-test/owner.json` retains the exact project and image alongside its private configuration; recover that project before running again. Run this test separately from other media, phone or recording jobs on a laptop.
+
+## Production install and recovery
+
+Build the application and meeting server as above and cache the pinned PostgreSQL, Redis and Caddy images. Run on a local Docker daemon with OpenSSL 3. The test creates two disposable Compose projects. It publishes HTTPS on a random loopback port and uses a temporary test CA without modifying system trust.
+
+```sh
+docker pull redis:8.2.10-alpine3.22
+docker pull caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
+COVEMEET_APP_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
+COVEMEET_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
+  node scripts/production-test.mjs
+```
+
+The test stops and restarts PostgreSQL, LiveKit and Redis individually. It checks readiness and API process continuity, then backs up a schedule and encrypted fixture. After restoring into fresh volumes, it verifies organizer access, decrypts the entire fixture and checks that raw video was excluded. Only the test projects and their volumes are removed.
 
 ## Guest rejoin browser regression
 
@@ -63,6 +79,26 @@ BROWSER_REJOIN_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --fo
 The guarded runner requires the pinned PostgreSQL image locally, creates a fresh project, binds the API only on an available loopback port, and verifies that its public origin matches that port. It never builds or pulls images. Results are under `test-results/browser-rejoin/`. An unconfirmed cleanup retains the exact project journal and private configuration under `runtime/browser-rejoin-*`; recover that project before another run. Run separately from other media or recording fixtures.
 
 To use an already isolated, self-hosted test installation, set `BASE_URL` to its bare loopback HTTP(S) origin, `BROWSER_EXECUTABLE` to the installed browser's absolute path, and `BROWSER_REJOIN_CREATION_KEY_FILE` to a private file containing that installation's creation key. Then run `node --test scripts/validation/browser-rejoin.test.mjs`. `BROWSER_REJOIN_CREATION_KEY` is an alternative private environment input. HTTPS must already be trusted by both Node and the browser; certificate bypasses are not used.
+
+## Two-browser synthetic transport
+
+`scripts/browser-transport-test.mjs` is an optional local test of ordinary lobby admission, chat, video, a speaking indicator, document reload/reconnect and explicit leave. It runs two clean Chromium contexts against its own disposable self-hosted core, PostgreSQL and embedded TURN/UDP server. Both browsers must select actual relay candidates with connected DTLS and exchange increasing RTP bytes and decoded video frames. The report records measured decoded fps and cipher names; this is local transport evidence, not production, capacity or browser interoperability qualification.
+
+Install the validation dependencies above and provide a compatible Chromium executable or Playwright Chromium headless shell. Build/cache the core and hardened SFU from `infra/livekit.Dockerfile`, and cache PostgreSQL separately. All three image inputs must be immutable local IDs; the runner never builds or pulls:
+
+```sh
+BROWSER_EXECUTABLE=/absolute/path/to/compatible/chromium \
+BROWSER_TRANSPORT_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
+BROWSER_TRANSPORT_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
+BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect postgres:17.11-alpine3.23 --format '{{.Id}}')" \
+  node scripts/browser-transport-test.mjs
+```
+
+The runner requires a local Docker socket. It publishes only two available `127.0.0.1` ports: the application TCP port and authenticated TURN/UDP port. Raw signaling, direct RTC, PostgreSQL and the bounded internal relay range remain unmapped. It uses fresh credentials, no existing installation or trust, and limits the three containers to 2 CPUs and 1.25 GiB total. Run separately from other media/recording jobs on a laptop.
+
+No physical device access is available. Camera requests return animated canvas tracks; microphone requests return an in-memory oscillator connected only to a media-stream destination. Chrome and every media element are muted, audio destination connections are blocked, and screen capture is rejected. Both video rendering and silent audio RTP are tested. Screenshots contain only generated fixture content, with password and read-only link inputs masked.
+
+Each Docker startup, browser run and teardown is bounded (100, 240 and 65 seconds respectively). The browser closes its pages first and allows 35 seconds for browser closure, including Playwright's forced cleanup window. Unconfirmed browser, meeting or fixture cleanup fails the run. Sanitized diagnostics, media counters and screenshots go under `test-results/browser-transport/`. If Docker cleanup cannot be confirmed, the exact ownership journal and private recovery configuration remain under `runtime/browser-transport-*`; recover only that project before another run. A reload reconnects the admitted session and explicitly restarts video when needed; automatic camera restoration across a full document reload is not required.
 
 ## Local development
 

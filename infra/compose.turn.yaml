@@ -1,0 +1,22 @@
+# Use a separate IP for TURN/TLS and HTTPS when both listen on port 443.
+services:
+  livekit:
+    environment:
+      TURN_DOMAIN: ${TURN_DOMAIN:?Set the hostname on the TURN certificate}
+    ports:
+      - "${TURN_BIND_IP:?Set the local TURN address}:443:443/tcp"
+      # LiveKit advertises UDP on RTC.node_ip, and TLS on TURN_DOMAIN.
+      - "${EDGE_BIND_IP:?Set the local web and media address}:3478:3478/udp"
+    volumes:
+      - type: bind
+        source: ${TURN_CERT_FILE:?Set the TURN certificate chain}
+        target: /etc/turn/server.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TURN_KEY_FILE:?Set the TURN private key}
+        target: /etc/turn/server.key
+        read_only: true
+        bind:
+          create_host_path: false

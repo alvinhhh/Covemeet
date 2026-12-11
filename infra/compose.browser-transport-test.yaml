@@ -1,0 +1,74 @@
+# Disposable loopback-only transport fixture. Use scripts/browser-transport-test.mjs.
+services:
+  postgres:
+    image: ${BROWSER_TRANSPORT_POSTGRES_IMAGE:?}
+    environment:
+      POSTGRES_USER: transport
+      POSTGRES_DB: transport
+      POSTGRES_PASSWORD: ${BROWSER_TRANSPORT_DB_PASSWORD:?}
+    tmpfs: [/var/lib/postgresql/data]
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U transport -d transport]
+      interval: 2s
+      timeout: 2s
+      retries: 25
+  livekit:
+    image: ${BROWSER_TRANSPORT_LIVEKIT_IMAGE:?}
+    command: [--config, /etc/livekit.yaml]
+    volumes:
+      - ${BROWSER_TRANSPORT_FIXTURE_DIRECTORY:?}/livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "127.0.0.1:${BROWSER_TRANSPORT_TURN_PORT:?}:${BROWSER_TRANSPORT_TURN_PORT:?}/udp"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    cpus: 0.5
+  core:
+    image: ${BROWSER_TRANSPORT_CORE_IMAGE:?}
+    ports:
+      - "127.0.0.1:${BROWSER_TRANSPORT_API_PORT:?}:4100/tcp"
+    environment:
+      NODE_ENV: development
+      EDITION: self-hosted
+      HOST: 0.0.0.0
+      PORT: 4100
+      SITE_ORIGIN: http://127.0.0.1:${BROWSER_TRANSPORT_API_PORT:?}
+      STATIC_DIR: /app/apps/web/dist
+      DATABASE_URL: postgresql://transport:${BROWSER_TRANSPORT_DB_PASSWORD}@postgres:5432/transport
+      SESSION_SECRET: ${BROWSER_TRANSPORT_SESSION_SECRET:?}
+      CREATION_KEY: ${BROWSER_TRANSPORT_CREATION_KEY:?}
+      LIVEKIT_URL: http://livekit:7880
+      LIVEKIT_API_KEY: ${BROWSER_TRANSPORT_LIVEKIT_KEY:?}
+      LIVEKIT_API_SECRET: ${BROWSER_TRANSPORT_LIVEKIT_SECRET:?}
+      RECORDING_ENABLED: "false"
+      RECORDING_DIR: /tmp/recordings
+      SMTP_HOST: ""
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    cpus: 1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          CMD,
+          node,
+          -e,
+          "fetch('http://127.0.0.1:4100/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+networks:
+  default:
+    driver: bridge

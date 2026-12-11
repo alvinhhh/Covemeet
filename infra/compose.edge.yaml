@@ -1,0 +1,37 @@
+# Public HTTPS for the single-host stack. Only Caddy shares this network with the app.
+services:
+  app:
+    ports: !reset []
+    networks:
+      default: {}
+      ingress:
+        ipv4_address: ${EDGE_PREFIX:-172.30.254}.3
+    environment:
+      TRUST_PROXY: ${EDGE_PREFIX:-172.30.254}.2
+  edge:
+    image: caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
+    environment:
+      CADDY_SITES: ${CADDY_SITES:?Run node scripts/bootstrap.mjs --production}
+    volumes:
+      - ./Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - edge-data:/data
+      - edge-config:/config
+    ports:
+      - "${EDGE_BIND_IP:-0.0.0.0}:80:80/tcp"
+      - "${EDGE_BIND_IP:-0.0.0.0}:443:443/tcp"
+      - "${EDGE_BIND_IP:-0.0.0.0}:443:443/udp"
+    networks:
+      ingress:
+        ipv4_address: ${EDGE_PREFIX:-172.30.254}.2
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+networks:
+  ingress:
+    ipam:
+      config:
+        - subnet: ${EDGE_PREFIX:-172.30.254}.0/29
+volumes:
+  edge-data:
+  edge-config:

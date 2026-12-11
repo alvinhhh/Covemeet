@@ -1,8 +1,9 @@
-# Single-host staging template. Complete release gates before external use.
+# Single-host installation. Add -f infra/compose.edge.yaml for public HTTPS.
 # Run from repository root with --env-file .env -f infra/compose.production.yaml.
 name: meeting-platform
 services:
   app:
+    image: ${COVEMEET_APP_IMAGE:-${COMPOSE_PROJECT_NAME}-app}
     build:
       context: ..
       dockerfile: Dockerfile
@@ -18,7 +19,7 @@ services:
       LIVEKIT_URL: http://livekit:7880
       RECORDING_DIR: /recordings
       EGRESS_FILE_ROOT: /recordings
-      RECORDING_ENABLED: "false"
+      RECORDING_ENABLED: ${RECORDING_ENABLED:-false}
     ports:
       - "127.0.0.1:4100:4100"
     volumes:
@@ -35,6 +36,8 @@ services:
       - /tmp:rw,noexec,nosuid,size=64m
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    init: true
+    stop_grace_period: 45s
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,8 +46,15 @@ services:
       livekit:
         condition: service_started
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4100/api/ready', {signal: AbortSignal.timeout(3000)}).then(r => { if (!r.ok) process.exitCode = 1; }).catch(() => { process.exitCode = 1; })"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
   postgres:
     image: postgres:17.11-alpine3.23
+    entrypoint: ["/bin/sh", "/etc/postgresql/start.sh"]
     command:
       - postgres
       - -c
@@ -52,17 +62,21 @@ services:
       - -c
       - ssl_cert_file=/etc/postgresql/server.crt
       - -c
-      - ssl_key_file=/etc/postgresql/server.key
+      - ssl_key_file=/run/postgres-tls/server.key
       - -c
       - ssl_min_protocol_version=TLSv1.2
       - -c
       - hba_file=/etc/postgresql/pg_hba.conf
     environment:
-      POSTGRES_USER: meeting
+      POSTGRES_USER: postgres
       POSTGRES_DB: meeting
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set database secret}
+      MEETING_PASSWORD: ${POSTGRES_PASSWORD:?Set database secret}
+    tmpfs:
+      - /run/postgres-tls:rw,noexec,nosuid,size=1m,mode=0700
     volumes:
       - postgres-data:/var/lib/postgresql/data
+      - ./postgres-start.sh:/etc/postgresql/start.sh:ro
+      - ./postgres-init.sql:/docker-entrypoint-initdb.d/meeting.sql:ro
       - type: bind
         source: ${POSTGRES_TLS_CERT_FILE:?Set a server certificate valid for postgres}
         target: /etc/postgresql/server.crt
@@ -77,7 +91,7 @@ services:
           create_host_path: false
       - ./postgres.production.hba:/etc/postgresql/pg_hba.conf:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U meeting -d meeting"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U meeting -d meeting"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -107,7 +121,7 @@ services:
       retries: 12
     restart: unless-stopped
   livekit:
-    image: covemeet-livekit:local
+    image: ${COVEMEET_LIVEKIT_IMAGE:-covemeet-livekit:local}
     build:
       context: ..
       dockerfile: infra/livekit.Dockerfile
@@ -121,6 +135,7 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+    stop_grace_period: 45s
     restart: unless-stopped
   egress:
     image: meeting-platform-egress:1.14.1-uid1000

@@ -1,0 +1,289 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile, symlink } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { executeBackup, parseArguments, validateArchive } from "./backup.mjs";
+
+function archive(entries = [{ name: "./", type: "5", content: "" }]) {
+  const chunks = [];
+  for (const { name, type = "0", content = "fixture ciphertext", declaredSize } of entries) {
+    const body = Buffer.from(content);
+    const header = Buffer.alloc(512);
+    const put = (offset, value) => header.write(value, offset, "ascii");
+    put(0, name);
+    put(100, "0000600\0");
+    put(108, "0001750\0");
+    put(116, "0001750\0");
+    put(124, (declaredSize ?? body.length).toString(8).padStart(11, "0") + "\0");
+    put(136, "00000000000\0");
+    put(148, "        ");
+    put(156, type);
+    put(257, "ustar\0");
+    put(263, "00");
+    const checksum = header.reduce((sum, byte) => sum + byte, 0);
+    put(148, checksum.toString(8).padStart(6, "0") + "\0 ");
+    chunks.push(header, body, Buffer.alloc((512 - (body.length % 512)) % 512));
+  }
+  return Buffer.concat([...chunks, Buffer.alloc(1024)]);
+}
+
+async function fixture(
+  t,
+  {
+    recordingArchive = archive(),
+    state = "exited",
+    database = "empty",
+    files = "0",
+    exists = true,
+    owner = "fixture",
+  } = {},
+) {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), "covemeet-backup-test-"));
+  t.after(() => rm(temporary, { recursive: true, force: true }));
+  const repoRoot = path.join(temporary, "repo");
+  await mkdir(repoRoot);
+  const directory = path.join(temporary, "backup");
+  const calls = [];
+  const run = async (args, options = {}) => {
+    calls.push({ args, options });
+    if (args.includes("ps"))
+      return JSON.stringify([
+        { Service: "postgres", State: "running" },
+        { Service: "app", State: state },
+      ]);
+    if (args.includes("config"))
+      return JSON.stringify({
+        name: "fixture",
+        services: { app: { image: "fixture-app:tested" } },
+        volumes: { "encrypted-recordings": { name: "fixture_encrypted-recordings" } },
+      });
+    if (args[0] === "volume" && args[1] === "ls") return exists ? "fixture_encrypted-recordings" : "";
+    if (args[0] === "volume" && args[1] === "inspect") return owner + "/encrypted-recordings";
+    if (args.includes("psql")) return database;
+    if (args.some((value) => value.includes("readdirSync('/recordings/encrypted').length")))
+      return files;
+    if (options.outputFile)
+      await writeFile(
+        options.outputFile,
+        args.includes("pg_dump") ? Buffer.from("PGDMP fixture") : recordingArchive,
+        { flag: "wx", mode: 0o600 },
+      );
+    return "";
+  };
+  const backup = () =>
+    executeBackup({ action: "backup", directory, project: "isolated-target" }, { run, repoRoot });
+  const restore = () =>
+    executeBackup({ action: "restore", directory, project: "isolated-target" }, { run, repoRoot });
+  return { temporary, repoRoot, directory, calls, run, backup, restore };
+}
+
+test("backup CLI requires an absolute directory and a plain Compose project name", () => {
+  assert.deepEqual(parseArguments(["backup", "/offline/backup", "--project", "target"]), {
+    action: "backup",
+    directory: "/offline/backup",
+    project: "target",
+  });
+  for (const args of [
+    ["backup", "relative"],
+    ["restore", "/backup", "--project", "-bad"],
+    ["backup", "/backup", "--env-file", "other.env"],
+  ]) {
+    assert.throws(() => parseArguments(args));
+  }
+});
+
+test("cold backup exports only the database and ciphertext with private permissions and checksums", async (t) => {
+  const f = await fixture(t, {
+    recordingArchive: archive([
+      { name: "./", type: "5", content: "" },
+      { name: "./test.mprec", content: "ciphertext" },
+    ]),
+  });
+  await f.backup();
+  assert.equal((await stat(f.directory)).mode & 0o777, 0o700);
+  for (const name of ["database.dump", "recordings.tar", "SHA256SUMS"]) {
+    assert.equal((await stat(path.join(f.directory, name))).mode & 0o777, 0o600);
+  }
+  assert.match(
+    await readFile(path.join(f.directory, "SHA256SUMS"), "utf8"),
+    /^[a-f0-9]{64}  database.dump\n[a-f0-9]{64}  recordings.tar\n$/,
+  );
+  const dump = f.calls.find(({ args }) => args.includes("pg_dump"));
+  assert.deepEqual(dump.args.slice(-9), [
+    "postgres",
+    "pg_dump",
+    "-U",
+    "meeting",
+    "-d",
+    "meeting",
+    "-Fc",
+    "--no-owner",
+    "--no-acl",
+  ]);
+  const volume = f.calls.find(({ options }) => options.outputFile?.endsWith("recordings.tar"));
+  assert.equal(volume.args[0], "run");
+  assert.ok(volume.args.includes("--pull") && volume.args.includes("--read-only"));
+  assert.equal(volume.args[volume.args.indexOf("--network") + 1], "none");
+  assert.equal(
+    volume.args[volume.args.indexOf("--mount") + 1],
+    "type=volume,src=fixture_encrypted-recordings,dst=/recordings/encrypted,readonly",
+  );
+  assert.ok(!volume.args.includes("--build") && !volume.args.includes("--service-ports"));
+  assert.ok(!JSON.stringify(f.calls).includes("/recordings/raw"));
+  assert.ok(f.calls.some(({ args }) => args[0] === "image" && args.at(-1) === "fixture-app:tested"));
+  const status = f.calls.find(({ args }) => args.includes("ps"));
+  assert.deepEqual(status.args.slice(-6), ["--profile", "egress", "ps", "--all", "--format", "json"]);
+});
+
+test("backup never creates a missing volume or copies a foreign volume", async (t) => {
+  for (const options of [{ exists: false }, { owner: "other-project" }]) {
+    const f = await fixture(t, options);
+    await assert.rejects(f.backup(), /[Cc]iphertext volume/);
+    assert.ok(!f.calls.some(({ args }) => args[0] === "run" || args.includes("create")));
+  }
+});
+
+test("restore accepts an empty recording volume and restores the database in one transaction", async (t) => {
+  const f = await fixture(t);
+  await f.backup();
+  f.calls.length = 0;
+  await f.restore();
+  const extraction = f.calls.find(({ args }) => args.includes("tar"));
+  assert.ok(extraction.args.includes("--keep-old-files"));
+  assert.ok(!extraction.args.includes("--no-overwrite-dir"));
+  const restore = f.calls.find(({ args }) => args.includes("pg_restore"));
+  assert.ok(restore.args.includes("--single-transaction") && restore.args.includes("--exit-on-error"));
+  assert.ok(restore.args.includes("--no-owner") && restore.args.includes("--no-acl"));
+  assert.ok(f.calls.indexOf(extraction) < f.calls.indexOf(restore));
+  assert.ok(f.calls.every(({ args }) => args[0] !== "compose" || args.includes("isolated-target")));
+  assert.ok(!f.calls.some(({ args }) => args.includes("up") || args.includes("--service-ports")));
+});
+
+test("restore refuses a nonempty database before extracting files", async (t) => {
+  const f = await fixture(t, { database: "nonempty" });
+  await f.backup();
+  f.calls.length = 0;
+  await assert.rejects(f.restore(), /empty target database/);
+  assert.ok(!f.calls.some(({ args }) => args.includes("tar") || args.includes("pg_restore")));
+});
+
+test("restore refuses a nonempty ciphertext volume without writing the database", async (t) => {
+  const f = await fixture(t, { files: "1" });
+  await f.backup();
+  f.calls.length = 0;
+  await assert.rejects(f.restore(), /empty ciphertext volume/);
+  assert.ok(!f.calls.some(({ args }) => args.includes("tar") || args.includes("pg_restore")));
+});
+
+test("restore detects corruption before invoking Docker", async (t) => {
+  const f = await fixture(t);
+  await f.backup();
+  f.calls.length = 0;
+  await writeFile(path.join(f.directory, "database.dump"), "modified");
+  await assert.rejects(f.restore(), /checksum mismatch/);
+  assert.equal(f.calls.length, 0);
+});
+
+test("backup refuses running, restarting, or paused writers", async (t) => {
+  for (const state of ["running", "restarting", "paused"]) {
+    const f = await fixture(t, { state });
+    await assert.rejects(f.backup(), /Stop app and egress/);
+    assert.equal(f.calls.length, 1);
+    await assert.rejects(stat(f.directory), { code: "ENOENT" });
+  }
+});
+
+test("backup refuses an active egress worker or a stopped database", async (t) => {
+  for (const rows of [
+    [
+      { Service: "postgres", State: "running" },
+      { Service: "egress", State: "running" },
+    ],
+    [{ Service: "postgres", State: "exited" }],
+  ]) {
+    const f = await fixture(t);
+    await assert.rejects(
+      executeBackup(
+        { action: "backup", directory: f.directory },
+        {
+          repoRoot: f.repoRoot,
+          run: async () => JSON.stringify(rows),
+        },
+      ),
+      /Stop app and egress|Start only the target PostgreSQL/,
+    );
+    await assert.rejects(stat(f.directory), { code: "ENOENT" });
+  }
+});
+
+test("restore rejects a symlinked backup entry before invoking Docker", async (t) => {
+  const f = await fixture(t);
+  await f.backup();
+  f.calls.length = 0;
+  const dump = path.join(f.directory, "database.dump");
+  const external = path.join(f.temporary, "database.dump");
+  await writeFile(external, await readFile(dump));
+  await rm(dump);
+  await symlink(external, dump);
+  await assert.rejects(f.restore(), /regular files/);
+  assert.equal(f.calls.length, 0);
+});
+
+test("backup refuses repository destinations, including parent-directory symlinks", async (t) => {
+  const f = await fixture(t);
+  const link = path.join(f.temporary, "link");
+  await symlink(f.repoRoot, link);
+  for (const directory of [path.join(f.repoRoot, "backup"), path.join(link, "backup")]) {
+    await assert.rejects(
+      executeBackup({ action: "backup", directory }, { run: f.run, repoRoot: f.repoRoot }),
+      /outside the repository/,
+    );
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test("backup fails without a completion checksum if an export command fails", async (t) => {
+  const f = await fixture(t);
+  const run = async (args, options) => {
+    if (args.includes("pg_dump")) throw new Error("export failed");
+    return f.run(args, options);
+  };
+  await assert.rejects(
+    executeBackup({ action: "backup", directory: f.directory }, { run, repoRoot: f.repoRoot }),
+    /export failed/,
+  );
+  await assert.rejects(stat(path.join(f.directory, "SHA256SUMS")), { code: "ENOENT" });
+  await assert.rejects(f.backup(), { code: "EEXIST" });
+});
+
+test("archive validation rejects links, traversal, duplicate entries, corruption, and truncation", async (t) => {
+  const f = await fixture(t);
+  const file = path.join(f.temporary, "archive.tar");
+  const cases = [
+    archive([{ name: "./link", type: "2" }]),
+    archive([{ name: "./link", type: "1" }]),
+    archive([{ name: "../escape" }]),
+    archive([{ name: "/absolute" }]),
+    archive([{ name: "./sub/file" }]),
+    archive([{ name: "./\u00e1" }]),
+    archive([{ name: "./same" }, { name: "./same" }]),
+    archive().subarray(0, 512),
+  ];
+  const corrupt = archive([{ name: "./file" }]);
+  corrupt[0] ^= 1;
+  cases.push(corrupt);
+  for (const buffer of cases) {
+    await writeFile(file, buffer);
+    await assert.rejects(validateArchive(file));
+  }
+});
+
+test("archive validation explicitly rejects sizes beyond the ustar file limit", async (t) => {
+  const f = await fixture(t);
+  const file = path.join(f.temporary, "oversized.tar");
+  await writeFile(file, archive([{ name: "./large.mprec", declaredSize: 8 * 1024 ** 3 }]));
+  await assert.rejects(validateArchive(file), /8 GiB minus 1 byte/);
+  await writeFile(file, archive([{ name: "./large.mprec", declaredSize: 8 * 1024 ** 3 - 1 }]));
+  await assert.rejects(validateArchive(file), /Truncated recordings archive payload/);
+});

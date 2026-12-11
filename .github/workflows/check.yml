@@ -24,6 +24,8 @@ jobs:
           --health-retries 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
@@ -32,8 +34,9 @@ jobs:
         run: |
           mkdir -p security-results
           git rev-parse HEAD > security-results/commit.txt
-          sha256sum package-lock.json > security-results/package-lock.sha256
+          sha256sum package-lock.json scripts/validation/package-lock.json > security-results/package-lock.sha256
           npm audit --package-lock-only --audit-level=moderate --json > security-results/audit.json
+          npm audit --prefix scripts/validation --package-lock-only --audit-level=moderate --json > security-results/validation-audit.json
       - run: npm ci
       - name: Installed dependency inventory
         run: npm sbom --sbom-format=cyclonedx --sbom-type=application > security-results/sbom.cdx.json
@@ -47,16 +50,22 @@ jobs:
             security-results/package-lock.sha256
             security-results/sbom.cdx.json
             security-results/audit.json
+            security-results/validation-audit.json
           retention-days: 14
           if-no-files-found: error
       - run: npm run check
       - run: npm test
+      - name: Meeting and webinar admission limits
+        timeout-minutes: 5
+        run: node --import tsx --test --test-concurrency=1 apps/api/test/capacity-admission.test.ts
+        env:
+          COVEMEET_CAPACITY_ACCEPTANCE: "1"
       - name: Shared email budget concurrency and restart
         run: node --import tsx --test packages/mail/test/budget-postgres.integration.test.ts
         env:
           MAIL_TEST_DATABASE_URL: postgres://mail_test:ci-only-mail-test-password@127.0.0.1:5432/covemeet_mail_test
       - name: Local network and relay validation helpers
-        run: node --test scripts/local-start.test.mjs scripts/local-network-test.test.mjs scripts/validation/browser-turn.test.mjs scripts/ci-image-security.test.mjs
+        run: node --test scripts/production.test.mjs scripts/backup.test.mjs scripts/local-start.test.mjs scripts/local-network-test.test.mjs scripts/validation/browser-turn.test.mjs scripts/ci-image-security.test.mjs
       - run: npm run build
       - name: PostgreSQL certificate validation and plaintext refusal
         run: node scripts/database-tls-test.mjs
@@ -78,22 +87,40 @@ jobs:
           name: media-generation-validation
           path: test-results/media-generation/*.json
           if-no-files-found: ignore
+      - name: HTTPS, service outages and populated restore
+        timeout-minutes: 7
+        run: |
+          docker pull redis:8.2.10-alpine3.22
+          docker pull caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
+          COVEMEET_APP_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
+          COVEMEET_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
+            node scripts/production-test.mjs
       - name: Browser validation dependencies
         timeout-minutes: 2
         run: npm ci --prefix scripts/validation --ignore-scripts --omit=optional --no-audit
-      - name: Guest rejoin browser regression
-        timeout-minutes: 7
+      - name: Scheduling and guest rejoin browser regressions
+        timeout-minutes: 11
         run: |
           BROWSER_EXECUTABLE="$(command -v google-chrome || command -v chromium)" \
           BROWSER_REJOIN_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
           BROWSER_REJOIN_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
             node scripts/browser-rejoin-test.mjs
+      - name: Two-browser video, audio and reconnect through TURN
+        timeout-minutes: 8
+        run: |
+          BROWSER_EXECUTABLE="$(command -v google-chrome || command -v chromium)" \
+          BROWSER_TRANSPORT_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
+          BROWSER_TRANSPORT_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
+          BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect postgres:17.11-alpine3.23 --format '{{.Id}}')" \
+            node scripts/browser-transport-test.mjs
       - name: Browser regression evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: browser-rejoin-validation
-          path: test-results/browser-rejoin/
+          path: |
+            test-results/browser-rejoin/
+            test-results/browser-transport/
           if-no-files-found: ignore
       - name: Isolated phone admission and audio relay
         run: node scripts/phone-test.mjs

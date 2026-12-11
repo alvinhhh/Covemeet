@@ -1,12 +1,22 @@
-# Supply the real domain. Requires reviewed trusted-proxy IP handling in the app.
-meet.example.com {
+{
+  admin off
+  persist_config off
+  # Request URLs and headers can include organizer and recording links.
+  log {
+    exclude http.log.access http.log.error
+  }
+}
+
+{$CADDY_SITES:meet.example.com} {
   tls {
     protocols tls1.3
   }
   # Machine-only phone control is reachable on the private application network.
   # Never forward it through a public meeting origin, even with a valid key.
   respond /api/internal/* 404
-  reverse_proxy 127.0.0.1:4100
-  # Do not enable URL access logging: paths/query strings may contain capabilities.
+  reverse_proxy {$COVEMEET_UPSTREAM:app:4100} {
+    header_up X-Forwarded-For {remote_host}
+    header_up -Forwarded
+  }
   header Strict-Transport-Security "max-age=31536000"
 }

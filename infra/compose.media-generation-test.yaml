@@ -16,7 +16,7 @@ services:
       timeout: 2s
       retries: 30
   media-livekit:
-    image: covemeet-livekit:local
+    image: ${COVEMEET_LIVEKIT_IMAGE:-covemeet-livekit:local}
     build:
       context: ..
       dockerfile: infra/livekit.Dockerfile
