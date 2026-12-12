@@ -336,6 +336,22 @@ test("ending a meeting continues across structurally absent main and breakout ro
   assert.deepEqual(calls, [f.meeting.room, f.meeting.breakouts[0]!.room]);
 });
 
+test("one failed room deletion does not leave the other breakouts running", async (t) => {
+  const f = await fixture(t);
+  f.meeting.breakouts = ["one", "two"].map((name) => ({
+    id: randomUUID(), name, room: name,
+  }));
+  const failure = new ServerError("TwirpError", "unavailable", 503, "unavailable");
+  const removed: string[] = [];
+  f.media.client.deleteRoom = async (room) => {
+    if (room === f.meeting.room) throw failure;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    removed.push(room);
+  };
+  await assert.rejects(f.media.end(f.meeting), (error) => error === failure);
+  assert.deepEqual(removed.sort(), ["one", "two"]);
+});
+
 test("media cleanup preserves unrecognized, authentication, service and network failures", async (t) => {
   const f = await fixture(t);
   for (const error of [

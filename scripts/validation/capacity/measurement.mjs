@@ -211,6 +211,28 @@ export async function admitBatch(indices, admit, controller) {
   controller.signal.throwIfAborted();
 }
 
+export function verifyMediaStopped(before, after, peers) {
+  for (const sample of [before, after]) {
+    assert.equal(sample.type, "drain");
+    assert.equal(sample.peers, peers);
+    assert(Number.isSafeInteger(sample.received) && sample.received > 0);
+  }
+  const quietMs = sampleIntervalMs(before, after, 1000);
+  assert.equal(
+    after.received,
+    before.received,
+    "Media continued after host end",
+  );
+  return quietMs;
+}
+
+export function hostEndComplete(meeting, signalingIdle) {
+  assert.equal(meeting.ended, true, "Meeting stayed active after host end");
+  assert.equal(meeting.locked, true, "Meeting was not locked after host end");
+  assert.equal(typeof meeting.cleanupPending, "boolean");
+  return !meeting.cleanupPending && signalingIdle;
+}
+
 export function verifyWorkerStop(message, stopId) {
   assert(
     Number.isSafeInteger(stopId) &&

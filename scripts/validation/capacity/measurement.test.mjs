@@ -9,11 +9,51 @@ import {
   parseCgroupCPU,
   cpuDelta,
   checkRoomState,
+  hostEndComplete,
+  verifyMediaStopped,
   admitBatch,
   admissionGapMs,
   burstPauseMs,
   verifyWorkerStop,
 } from "./measurement.mjs";
+
+test("post-end silence requires stable packet counts across all peers for a full second", () => {
+  const first = {
+    type: "drain",
+    peers: 100,
+    received: 19000,
+    sampledMicros: 1,
+  };
+  const last = { ...first, sampledMicros: 1000001 };
+  assert.equal(verifyMediaStopped(first, last, 100), 1000);
+  for (const invalid of [
+    { peers: 99 },
+    { type: "snapshot" },
+    { received: 0 },
+    { received: 19001 },
+    { received: 18999 },
+    { sampledMicros: 999999 },
+  ])
+    assert.throws(() =>
+      verifyMediaStopped(first, { ...last, ...invalid }, 100),
+    );
+});
+
+test("host end needs a locked room, completed cleanup and idle signaling", () => {
+  const ended = { ended: true, locked: true, cleanupPending: false };
+  assert.equal(hostEndComplete(ended, true), true);
+  assert.equal(
+    hostEndComplete({ ...ended, cleanupPending: true }, true),
+    false,
+  );
+  assert.equal(hostEndComplete(ended, false), false);
+  for (const invalid of [
+    { ended: false },
+    { locked: false },
+    { cleanupPending: undefined },
+  ])
+    assert.throws(() => hostEndComplete({ ...ended, ...invalid }, true));
+});
 
 test("failed admission aborts its siblings and waits for late relays before teardown", async () => {
   const controller = new AbortController();

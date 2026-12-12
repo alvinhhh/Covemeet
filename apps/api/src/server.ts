@@ -1120,7 +1120,17 @@ export async function createApp(config: Config, store: Store, media: Media) {
       .code(complete ? 200 : 202)
       .send({ ok: true, cleanupPending: !complete });
   });
-  async function cleanupMeeting(m: Meeting) {
+  // The host request and the maintenance pass can meet while LiveKit is
+  // disconnecting a room. Share that attempt, including its failure.
+  const cleanups = new Map<string, Promise<boolean>>();
+  function cleanupMeeting(m: Meeting) {
+    const current = cleanups.get(m.id);
+    if (current) return current;
+    const attempt = finishMeeting(m).finally(() => cleanups.delete(m.id));
+    cleanups.set(m.id, attempt);
+    return attempt;
+  }
+  async function finishMeeting(m: Meeting) {
     let failed = false;
     try {
       await store.purgeWhiteboard(m.code);
@@ -1153,6 +1163,12 @@ export async function createApp(config: Config, store: Store, media: Media) {
     }
     await recordings.reconcile(m, "capture");
     const current = await store.get(m.code);
+    // Another API process may have completed the same durable cleanup.
+    if (
+      failed && m.cleanupPending && !m.hosted && current?.id === m.id &&
+      current.ended && current.cleanupPending === false
+    )
+      return true;
     if (
       !current ||
       current.recordings.some((r) =>

@@ -49,7 +49,7 @@ Each run prints its directory under `test-results/capacity/`.
 
 - `summary.json` records the image IDs, service resource samples, last successful step and cleanup. Require a successful exit, `status: passed`, the final peer count and all three cleanup flags.
 - `report.json` includes stream counts, minimum samples per stream, packet gaps, database writes and worker resource use. Each step also has raw counter snapshots. Gaps can include late or out-of-order packets.
-- `hostEnd` measures how long the host took to close the room after the last observation. All signaling connections must close, PostgreSQL must show a completed cleanup, and LiveKit must report no remaining room before fixture teardown.
+- `hostEnd` measures closure after the last observation. The API must immediately reject new joins and media grants. A pending response gives the server the rest of the 15-second window to finish cleanup. Signaling must close, both the host and PostgreSQL must report completion, and LiveKit must report no room before the fixture disconnects any clients. Receivers must then observe a full second without another audio or video packet within the same deadline. `roomDeletions` records each LiveKit response category and duration.
 - A stop can mean that the test machine ran out of headroom. Inspect `stop`, `error` and the last stage before drawing conclusions. The API and generated clients share a CPU and memory budget. The runner stops on sustained CPU saturation, high memory use, rapid projected growth or a database directory reaching 3.5 GiB.
 - If cleanup fails, inspect the matching Docker resources by their exact run label. Remove only the resources for the failed run. Keep the reports private.
 

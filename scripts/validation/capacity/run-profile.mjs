@@ -18,6 +18,8 @@ import {
   parseCgroupCPU,
   cpuDelta,
   checkRoomState,
+  hostEndComplete,
+  verifyMediaStopped,
   admitBatch,
   admissionGapMs,
   burstPauseMs,
@@ -189,7 +191,7 @@ class Client {
     this.index = index;
     this.ip = `198.18.${Math.floor(index / 250)}.${(index % 250) + 1}`;
   }
-  async request(method, path, body) {
+  async request(method, path, body, expectedStatus) {
     const response = await fetch(origin + path, {
       method,
       redirect: "error",
@@ -223,10 +225,10 @@ class Client {
       jar.set(pair.slice(0, at), pair.slice(at + 1));
     }
     this.cookie = [...jar].map(([key, value]) => `${key}=${value}`).join("; ");
-    if (!response.ok)
-      throw new Error(
-        `API rejected ${path.replace(/\/[^/]+\/action$/, "/participant/action")}: HTTP${response.status}`,
-      );
+    if (expectedStatus !== undefined) {
+      assert.equal(response.status, expectedStatus);
+    } else if (!response.ok)
+      throw new Error(`API rejected ${method} request: HTTP${response.status}`);
     return data;
   }
 }
@@ -477,7 +479,33 @@ try {
   }
   store = new PgStore(process.env.DATABASE_URL);
   await store.init();
-  app = await createApp(cfg, store, new LiveMedia(cfg, store));
+  const media = new LiveMedia(cfg, store);
+  const removeRoom = media.client.deleteRoom.bind(media.client);
+  media.client.deleteRoom = async (name) => {
+    const start = performance.now();
+    const sample = { outcome: "deleted" };
+    (report.roomDeletions ??= []).push(sample);
+    try {
+      await removeRoom(name);
+    } catch (error) {
+      // Store protocol categories only. SDK messages can contain room names.
+      sample.outcome = [
+        "not_found",
+        "unavailable",
+        "deadline_exceeded",
+        "internal",
+        "permission_denied",
+      ].includes(error.code)
+        ? error.code
+        : error.name === "TimeoutError"
+          ? "timeout"
+          : "error";
+      throw error;
+    } finally {
+      sample.elapsedMs = Math.ceil(performance.now() - start);
+    }
+  };
+  app = await createApp(cfg, store, media);
   await app.listen({ host: "127.0.0.1", port: 4100 });
   host = new Client(0);
   const created = await host.request("POST", "/api/meetings", {
@@ -750,21 +778,60 @@ try {
     "Missing signaling pair before host end",
   );
   activeStage = { target: peers.length, phase: "host-end" };
+  const closed = () => relays.every((relay) => relay.idle());
   const ending = performance.now();
-  const end = await host.request("POST", `/api/meetings/${room}/end`, {});
-  assert.equal(end.ok, true);
-  assert.equal(
-    end.cleanupPending,
-    false,
-    "Host end could not complete media cleanup",
+  const deadline = setTimeout(
+    () => abort.abort(new Error("Host end cleanup exceeded 15 seconds")),
+    15000,
   );
-  const ended = await store.get(room);
-  assert(ended.ended && ended.locked && ended.cleanupPending === false);
-  assert(!ended.participants.some((p) => p.enforcementPending));
-  const names = [ended.room, ended.webinar?.backstageRoom].filter(Boolean);
-  const closed = () => relays.every((r) => r.idle());
-  while (!closed() && performance.now() - ending < 15000)
-    await delay(50, undefined, { signal: abort.signal });
+  try {
+    const base = `/api/meetings/${room}`;
+    const end = await host.request("POST", base + "/end", {});
+    assert.equal(end.ok, true);
+    assert.equal(typeof end.cleanupPending, "boolean");
+    activeStage.initiallyPending = end.cleanupPending;
+    const guest = sessions.get(peers.at(-1).id);
+    await guest.request("POST", base + "/media", {}, 410);
+    await new Client(2000).request(
+      "POST",
+      base + "/join",
+      {
+        name: "Late guest",
+        password: reportPassword,
+      },
+      410,
+    );
+    // HTTP 202 means the room is closed to new admissions while the server
+    // retries cleanup. Never retry the end action or disconnect clients here.
+    let settled;
+    do {
+      check();
+      const { meeting } = await host.request("GET", base + "/state");
+      activeStage.cleanupPending = meeting.cleanupPending;
+      settled = hostEndComplete(meeting, closed());
+      if (!settled) await delay(500, undefined, { signal: abort.signal });
+    } while (!settled);
+    const ended = await store.get(room);
+    assert(ended.ended && ended.locked && ended.cleanupPending === false);
+    assert(!ended.participants.some((p) => p.enforcementPending));
+    const names = [ended.room, ended.webinar?.backstageRoom].filter(Boolean);
+    assert.equal(
+      (await service.listRooms(names)).length,
+      0,
+      "Media room survived host end",
+    );
+    const drain = () => workerCall({ type: "drain", id: ++sequence });
+    const first = await drain();
+    await delay(1005, undefined, { signal: abort.signal });
+    activeStage.mediaQuietMs = verifyMediaStopped(
+      first,
+      await drain(),
+      peers.length,
+    );
+    check();
+  } finally {
+    clearTimeout(deadline);
+  }
   activeStage.signaling = relays.reduce((total, relay) => {
     const counts = relay.counts();
     for (const key of Object.keys(counts))
@@ -772,14 +839,14 @@ try {
     return total;
   }, {});
   assert(closed(), "Signaling sockets remained open after host end");
-  assert.equal(
-    (await service.listRooms(names)).length,
-    0,
-    "Media room survived host end",
-  );
+  assert(performance.now() - ending < 15000, "Host end exceeded 15 seconds");
   check();
   report.hostEnd = {
-    disconnectedPeers: peers.length,
+    closedSignalingSessions: peers.length,
+    mediaQuietMs: activeStage.mediaQuietMs,
+    initiallyPending: activeStage.initiallyPending,
+    deniedNewJoin: true,
+    deniedMediaRenewal: true,
     signaling: activeStage.signaling,
     elapsedMs: Math.ceil(performance.now() - ending),
     cleanupPending: false,

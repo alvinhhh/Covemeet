@@ -60,6 +60,7 @@ type peer struct {
 	publisher bool
 	mu        sync.Mutex
 	streams   map[string]*counters
+	received  atomic.Uint64
 }
 type looper struct {
 	lksdk.BaseSampleProvider
@@ -180,7 +181,7 @@ func decodeCommand(data []byte) (command, error) {
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return c, errors.New("invalid command")
 	}
-	if c.Type != "join" && (c.Type != "snapshot" && c.Type != "expect-end" && c.Type != "stop" || c.ID < 1 || c.ID > 1000000 || c.URL != "" || c.Token != "" || c.Publisher) {
+	if c.Type != "join" && (c.Type != "snapshot" && c.Type != "expect-end" && c.Type != "drain" && c.Type != "stop" || c.ID < 1 || c.ID > 1000000 || c.URL != "" || c.Token != "" || c.Publisher) {
 		return c, errors.New("invalid command fields")
 	}
 	return c, nil
@@ -244,6 +245,7 @@ func readRTP(ctx context.Context, p *peer, track *webrtc.TrackRemote, publicatio
 		if err != nil {
 			return
 		}
+		p.received.Add(1)
 		builder.Push(packet)
 		for {
 			packets := builder.PopPackets()
@@ -375,7 +377,7 @@ loop:
 			if !ok {
 				break loop
 			}
-			if closing.Load() && c.Type != "stop" {
+			if closing.Load() && c.Type != "stop" && c.Type != "drain" {
 				emit(map[string]any{"type": "fault", "failure": "command-after-end"})
 				failed.Store(true)
 				break loop
@@ -474,6 +476,18 @@ loop:
 				// every session. Keep peers alive until the API check completes.
 				closing.Store(true)
 				emit(map[string]any{"type": "expect-end", "id": c.ID, "peers": len(peers)})
+			case "drain":
+				if !closing.Load() {
+					fail("unexpected-drain")
+					break loop
+				}
+				// Count raw packets, including incomplete samples. Do not stop
+				// the readers until the controller verifies that delivery ceased.
+				var received uint64
+				for _, p := range peers {
+					received += p.received.Load()
+				}
+				emit(map[string]any{"type": "drain", "id": c.ID, "peers": len(peers), "received": received, "sampledMicros": time.Since(started).Microseconds()})
 			case "stop":
 				stopID = c.ID
 				break loop

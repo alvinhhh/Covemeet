@@ -194,6 +194,9 @@ func TestLoopbackOnlyJoinAndProfileBounds(t *testing.T) {
 	}
 }
 func TestCommandInputRejectsUnknownTrailingAndSecretFields(t *testing.T) {
+	if _, err := decodeCommand([]byte(`{"type":"drain","id":2013}`)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := decodeCommand([]byte(`{"type":"expect-end","id":2012}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +205,7 @@ func TestCommandInputRejectsUnknownTrailingAndSecretFields(t *testing.T) {
 			t.Fatal("invalid end command accepted")
 		}
 	}
-	for _, input := range []string{`{"type":"snapshot","id":1,"secret":"value"}`, `{"type":"snapshot","id":1} {}`, `{"type":"snapshot","id":1,"token":"value"}`, `{"type":"stop","id":0}`, `{"type":"unknown","id":1}`} {
+	for _, input := range []string{`{"type":"drain","id":1,"url":"http://example.test"}`, `{"type":"snapshot","id":1,"secret":"value"}`, `{"type":"snapshot","id":1} {}`, `{"type":"snapshot","id":1,"token":"value"}`, `{"type":"stop","id":0}`, `{"type":"unknown","id":1}`} {
 		if _, err := decodeCommand([]byte(input)); err == nil {
 			t.Fatal("invalid command accepted")
 		}

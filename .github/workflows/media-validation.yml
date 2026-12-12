@@ -86,7 +86,7 @@ jobs:
             jq '{
               profile, startedAt, finishedAt, images, status, result, passed, cleanup,
               resourceSamples, workerResourceSamples, resources, info, lastPassed,
-              stages, hostEnd, residualStage, recorderResources, capacity,
+              stages, hostEnd, roomDeletions, residualStage, recorderResources, capacity,
               audioCoverage, audioContent, content,
               failure: (.failure | if type == "object" then .stage else . end),
               webinar: (.webinarRecording | {content,

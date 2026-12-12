@@ -142,7 +142,7 @@ async function fixture(
     });
   const action = (id: string, action: string) =>
     host.request("POST", `${base}/participants/${id}/action`, { action });
-  return { app, store, issued, host, code, base, clients, join, action };
+  return { app, config, store, media, issued, host, code, base, clients, join, action };
 }
 
 for (const mode of ["meeting", "webinar"] as const)
@@ -234,6 +234,75 @@ test("recording files keep moving while a control pass is stuck", async (t) => {
   } finally {
     release();
   }
+});
+
+test("host end and maintenance share a cleanup attempt and retry failed media removal", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = await fixture(t, "meeting");
+  const guest = f.clients(1)[0]!;
+  const joined = await f.join(guest);
+  assert.equal((await f.action(joined.json().participantId, "admit")).statusCode, 200);
+  assert.equal((await guest.request("POST", f.base + "/media", {})).statusCode, 200);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let attempts = 0;
+  f.media.end = async () => {
+    if (++attempts !== 1) return;
+    started.resolve();
+    await release.promise;
+    throw new Error("Temporary room service outage");
+  };
+  const ending = f.host.request("POST", f.base + "/end", {});
+  await started.promise;
+  try {
+    t.mock.timers.tick(5000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(attempts, 1);
+    assert.equal((await guest.request("POST", f.base + "/media", {})).statusCode, 410);
+    assert.equal((await f.join(f.clients(1, 10)[0]!)).statusCode, 410);
+  } finally {
+    release.resolve();
+  }
+  const pending = await ending;
+  assert.equal(pending.statusCode, 202, pending.body);
+  assert.equal(pending.json().cleanupPending, true);
+  const read = async () => (await f.host.request("GET", f.base + "/state")).json().meeting;
+  assert.equal((await read()).cleanupPending, true);
+  t.mock.timers.tick(5000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 2);
+  const complete = await read();
+  assert.equal(complete.ended, true);
+  assert.equal(complete.locked, true);
+  assert.equal(complete.cleanupPending, false);
+  assert.ok((await f.store.get(f.code))!.participants.every((p) => !p.enforcementPending));
+});
+
+test("a delayed failure observes cleanup completed by another API process", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = await fixture(t, "meeting");
+  const other = await createApp(f.config, f.store, { ...f.media });
+  t.after(() => other.close());
+  const host = new Client(other, 0);
+  host.cookie = f.host.cookie;
+  const first = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  f.media.end = async () => {
+    first.resolve();
+    await finished.promise;
+    throw new Error("Lost deletion response");
+  };
+  const inFlight = f.host.request("POST", f.base + "/end", {});
+  await first.promise;
+  try {
+    const confirmed = await host.request("POST", f.base + "/end", {});
+    assert.equal(confirmed.statusCode, 200, confirmed.body);
+  } finally {
+    finished.resolve();
+  }
+  const result = await inFlight;
+  assert.equal(result.statusCode, 200, result.body);
+  assert.equal(result.json().cleanupPending, false);
 });
 
 test("ending a full self-hosted webinar does not reread the meeting per viewer", async (t) => {

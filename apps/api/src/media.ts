@@ -230,17 +230,23 @@ export class LiveMedia implements Media {
       ]))
         for (const ws of this.sockets.get(identity) ?? [])
           ws.close(4003, "Meeting ended");
-    if (this.available)
-      for (const room of [
-        m.room,
-        ...(m.webinar ? [m.webinar.backstageRoom] : []),
-        ...m.breakouts.map((b) => b.room),
-      ])
-        try {
-          await this.client.deleteRoom(room);
-        } catch (e) {
-          if (!(e instanceof ServerError && e.code === "not_found")) throw e;
-        }
+    if (!this.available) throw new HttpError(503, "Media cleanup is unavailable");
+    // A slow or failed main room must not keep the backstage or breakouts live.
+    // The meeting has at most 20 breakouts. Wait for every deletion before retrying.
+    const rooms = [
+      m.room,
+      ...(m.webinar ? [m.webinar.backstageRoom] : []),
+      ...m.breakouts.map((b) => b.room),
+    ];
+    const results = await Promise.allSettled(
+      rooms.map(async (room) => this.client.deleteRoom(room)),
+    );
+    for (const result of results)
+      if (result.status === "rejected") {
+        const error = result.reason;
+        if (!(error instanceof ServerError && error.code === "not_found"))
+          throw error;
+      }
   }
   attach(app: FastifyInstance) {
     const wss = new WebSocketServer({
