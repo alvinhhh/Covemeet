@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { TrackToggle, useLocalParticipant } from "@livekit/components-react";
+import {
+  TrackToggle,
+  useLocalParticipant,
+  useTrackToggle,
+} from "@livekit/components-react";
 import { Track, type LocalVideoTrack } from "livekit-client";
 import { BackgroundControls } from "./background-controls";
 import {
@@ -82,6 +86,13 @@ export function MediaControls({
     : isScreenShareEnabled
       ? "Stop sharing"
       : "Share screen";
+  const { buttonProps: microphoneProps, pending: microphoneBusy } =
+    useTrackToggle({
+      source: Track.Source.Microphone,
+      className: "button media-toggle",
+      captureOptions: captureDevice(inputDevices.microphoneId),
+      onDeviceError: (error) => setError(error.message),
+    });
   useEffect(() => {
     if (!audioAllowed)
       void localParticipant
@@ -108,12 +119,9 @@ export function MediaControls({
         </span>
       )}
       <fieldset className="media-control-guard" disabled={!audioAllowed}>
-        <TrackToggle
-          className="button media-toggle"
-          source={Track.Source.Microphone}
-          captureOptions={captureDevice(inputDevices.microphoneId)}
-          showIcon={false}
-          onDeviceError={(e) => setError(e.message)}
+        <button
+          {...microphoneProps}
+          type="button"
           title={microphoneAction}
           aria-label={microphoneAction}
         >
@@ -127,7 +135,7 @@ export function MediaControls({
                 ? "Mute"
                 : "Unmute"}
           </span>
-        </TrackToggle>
+        </button>
       </fieldset>
       <fieldset
         className="media-control-guard"
@@ -212,7 +220,7 @@ export function MediaControls({
             <CallDeviceSelect
               kind="audioinput"
               value={inputDevices.microphoneId}
-              disabled={!audioAllowed}
+              disabled={!audioAllowed || microphoneBusy}
               onSelect={(microphoneId) => {
                 setInputDevices((current) => ({ ...current, microphoneId }));
                 setError("");

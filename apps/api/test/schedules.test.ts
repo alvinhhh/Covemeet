@@ -447,6 +447,158 @@ test("concurrent Start and lost-response retries create one meeting without repl
   );
 });
 
+test("schedule ownership races keep Start, edits and cancellation consistent", async (t) => {
+  for (const kind of ["cancel", "edit"] as const) {
+    for (const first of ["start", "change"] as const) {
+      await t.test(
+        `${kind}, ${first} owns first`,
+        { timeout: 5000 },
+        async (t) => {
+          const f = await fixture(t),
+            s = await f.create();
+          const operation = { expectedRevision: 1, requestId: randomUUID() };
+          const original = f.store.withSchedule.bind(f.store);
+          let enter!: () => void,
+            release!: () => void,
+            gate = true;
+          const entered = new Promise<void>((resolve) => {
+            enter = resolve;
+          });
+          const held = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          t.after(() => release());
+          t.mock.method(f.store, "withSchedule", (id, change) =>
+            original(id, async (state, meeting) => {
+              if (gate) {
+                gate = false;
+                enter();
+                await held;
+              }
+              return change(state, meeting);
+            }),
+          );
+          const start = () =>
+            f.request(
+              "POST",
+              `/api/schedules/${s.id}/start`,
+              operation,
+              s.cookie,
+            );
+          const change = () =>
+            kind === "cancel"
+              ? f.request(
+                  "POST",
+                  `/api/schedules/${s.id}/cancel`,
+                  { expectedRevision: 1 },
+                  s.cookie,
+                )
+              : f.request(
+                  "PATCH",
+                  `/api/schedules/${s.id}`,
+                  {
+                    ...fields,
+                    password: undefined,
+                    title: "Edited winner",
+                    expectedRevision: 1,
+                  },
+                  s.cookie,
+                );
+          const firstRequest = first === "start" ? start() : change();
+          await entered;
+          const secondRequest = first === "start" ? change() : start();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          release();
+          const responses = await Promise.all([firstRequest, secondRequest]);
+          assert.deepEqual(
+            responses.map((r) => r.statusCode),
+            [200, 409],
+          );
+          const saved = (await f.store.getSchedule(s.id))!;
+          const visible = (
+            await f.request("GET", `/api/schedules/${s.id}`)
+          ).json().schedule;
+          assert.equal(saved.revision, 2);
+          assert.equal(visible.revision, saved.revision);
+          assert.equal(visible.status, saved.status);
+          if (first === "start") {
+            assert.equal(saved.status, "started");
+            assert.equal(f.store.data.size, 1);
+            assert.equal(
+              (await f.store.get(saved.meetingCode!))!.scheduleId,
+              s.id,
+            );
+            assert.equal(
+              visible.liveGuestUrl,
+              `${origin}/join/${saved.meetingCode}`,
+            );
+            assert.equal(
+              new URL(responses[0]!.json().hostUrl).pathname,
+              `/host/${saved.meetingCode}`,
+            );
+          } else {
+            assert.equal(
+              saved.status,
+              kind === "cancel" ? "canceled" : "scheduled",
+            );
+            assert.equal(saved.meetingCode, undefined);
+            assert.equal(f.store.data.size, 0);
+            assert.equal(visible.liveGuestUrl, null);
+            if (kind === "edit") assert.equal(saved.title, "Edited winner");
+          }
+        },
+      );
+    }
+  }
+});
+
+test("a lost post-commit Start response recovers the same meeting and host invitation", async (t) => {
+  const f = await fixture(t),
+    s = await f.create();
+  const operation = { expectedRevision: 1, requestId: randomUUID() };
+  const original = f.store.withSchedule.bind(f.store);
+  let loseResponse = true;
+  t.mock.method(f.store, "withSchedule", async (id, change) => {
+    const result = await original(id, change);
+    if (loseResponse) {
+      loseResponse = false;
+      throw new Error("response lost after commit");
+    }
+    return result;
+  });
+  const first = await f.request(
+    "POST",
+    `/api/schedules/${s.id}/start`,
+    operation,
+    s.cookie,
+  );
+  assert.equal(first.statusCode, 503);
+  const saved = (await f.store.getSchedule(s.id))!;
+  assert.equal(saved.status, "started");
+  const before = await f.store.get(saved.meetingCode!);
+  const retry = await f.request(
+    "POST",
+    `/api/schedules/${s.id}/start`,
+    operation,
+    s.cookie,
+  );
+  assert.equal(retry.statusCode, 200, retry.body);
+  const body = retry.json(),
+    host = new URL(body.hostUrl);
+  assert.equal(host.pathname, `/host/${saved.meetingCode}`);
+  assert.equal(
+    body.schedule.liveGuestUrl,
+    `${origin}/join/${saved.meetingCode}`,
+  );
+  assert.equal(f.store.data.size, 1);
+  assert.deepEqual(await f.store.getSchedule(s.id), saved);
+  assert.deepEqual(await f.store.get(saved.meetingCode!), before);
+  assert.equal(
+    (await f.enter(saved.meetingCode!, host.hash.slice(1))).statusCode,
+    200,
+  );
+});
+
 test("operator recovery requires a configured key and rotates capability, session and outstanding handoff", async (t) => {
   const f = await fixture(t),
     s = await f.create(),

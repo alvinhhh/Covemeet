@@ -22,7 +22,7 @@ import { roomSpotlight, spotlightTarget } from "./spotlight.js";
 import { acceptReaction, clearStaleReactions, reactionAllowed, reactionInput, roomReactions } from "./reactions.js";
 import type { Config } from "./config.js";
 import type { ChatMessage, Meeting, Participant, Store } from "./store.js";
-import { canShareScreen, clearRecordingLink } from "./store.js";
+import { canShareScreen, clearRecordingLink, maintenanceLimit } from "./store.js";
 import type { Media } from "./media.js";
 import { LiveMedia } from "./media.js";
 import {
@@ -528,12 +528,8 @@ export async function createApp(config: Config, store: Store, media: Media) {
         if (p.meter && !media.available)
           throw new Error("Media cleanup is unavailable");
         await media.remove(m, p);
-        await store.settleParticipantMeter(
-          m.code,
-          p.id,
-          p.mediaVersion,
-          p.meter,
-        );
+        if (p.meter)
+          await store.settleParticipantMeter(m.code, p.id, p.mediaVersion, p.meter);
         await store.change(m.code, (state) => {
           const live = state.participants.find((x) => x.id === p.id);
           if (live) completeMediaFence(live, p);
@@ -1139,13 +1135,11 @@ export async function createApp(config: Config, store: Store, media: Media) {
     try {
       if (!media.available) throw new Error("Media cleanup is unavailable");
       await media.end(m);
+      // Settlement needs the original connection. Unmetered peers have
+      // nothing to settle and must not cause a full roster read each.
       for (const p of m.participants)
-        await store.settleParticipantMeter(
-          m.code,
-          p.id,
-          p.mediaVersion,
-          p.meter,
-        );
+        if (p.meter)
+          await store.settleParticipantMeter(m.code, p.id, p.mediaVersion, p.meter);
       await store.change(m.code, (state) => {
         if (!state.ended) throw new Error("Meeting completion changed");
         for (const p of state.participants) {
@@ -3003,12 +2997,28 @@ export async function createApp(config: Config, store: Store, media: Media) {
   let controlPass: Promise<void> | undefined;
   let filesPass: Promise<void> | undefined;
   let deliveryPass: Promise<void> | undefined;
-  let deliveryCursor = 0;
+  let deliveryCursor: { after: string; through: string } | undefined;
   let retentionPass: Promise<void> | undefined;
   let retentionAfter: string | undefined;
   let scheduleRetentionAfter: string | undefined;
   let retentionNextAt = 0;
   let closing = false;
+  async function* maintenanceRooms(work: "control" | "files") {
+    // New rooms beyond this pass's last code can wait for the next sweep.
+    const through = await store.maintenanceThrough(work);
+    if (!through) return;
+    let after = "";
+    while (!closing) {
+      const page = await store.maintenancePage(work, after, through);
+      for (const m of page) {
+        if (closing) return;
+        yield m;
+      }
+      if (page.length < maintenanceLimit[work]) return;
+      after = page.at(-1)!.code;
+      if (after === through) return;
+    }
+  }
   const timer = setInterval(() => {
     if (
       !closing &&
@@ -3040,24 +3050,36 @@ export async function createApp(config: Config, store: Store, media: Media) {
     }
     if (!closing && !deliveryPass)
       deliveryPass = (async () => {
-        const meetings = await store.all();
-        const count = Math.min(meetings.length, 4);
-        for (let index = 0; index < count; index++)
-          await recordings
-            .reconcileDelivery(
-              meetings[(deliveryCursor + index) % meetings.length]!,
-            )
-            .catch(() => {});
-        if (meetings.length)
-          deliveryCursor = (deliveryCursor + count) % meetings.length;
+        const through = deliveryCursor?.through ?? await store.maintenanceThrough("delivery");
+        if (!through || closing) return;
+        const meetings = await store.maintenancePage("delivery", deliveryCursor?.after ?? "", through);
+        for (const m of meetings) {
+          if (closing) return;
+          await recordings.reconcileDelivery(m).catch(() => {});
+        }
+        const after = meetings.at(-1)?.code;
+        deliveryCursor = meetings.length === maintenanceLimit.delivery && after && after !== through
+          ? { after, through }
+          : undefined;
       })()
         .catch(() => {})
         .finally(() => {
           deliveryPass = undefined;
         });
+    // Neither a slow media operation nor a long file transfer should block
+    // the other queue. Each recording still has one owner at a time.
+    if (!closing && !filesPass)
+      filesPass = (async () => {
+        for await (const m of maintenanceRooms("files"))
+          await recordings.reconcile(m, "files").catch(() => {});
+      })()
+        .catch(() => {})
+        .finally(() => {
+          filesPass = undefined;
+        });
     if (controlPass || closing) return;
     controlPass = (async () => {
-      for (let m of await store.all()) {
+      for await (let m of maintenanceRooms("control")) {
         try {
           if (
             reconcileHostAbsence(
@@ -3115,7 +3137,10 @@ export async function createApp(config: Config, store: Store, media: Media) {
                     (p.phone && p.phone.leaseExpiresAt <= Date.now()))
                 ) {
                   p.status = "left";
-                  fenceParticipantMedia(state, p);
+                  // A completed room was already removed from the media
+                  // server. Expiring old cookies must not recreate its fences.
+                  if (!state.ended || state.cleanupPending !== false)
+                    fenceParticipantMedia(state, p);
                 }
               return structuredClone(state);
             });
@@ -3136,17 +3161,6 @@ export async function createApp(config: Config, store: Store, media: Media) {
       .catch(() => {})
       .finally(() => {
         controlPass = undefined;
-        // File I/O has its own single-flight pass so it cannot hold up capture
-        // deadlines in other rooms. Both use the same per-recording ownership.
-        if (!closing && !filesPass)
-          filesPass = (async () => {
-            for (const m of await store.all())
-              await recordings.reconcile(m, "files").catch(() => {});
-          })()
-            .catch(() => {})
-            .finally(() => {
-              filesPass = undefined;
-            });
       });
   }, 5000);
   timer.unref();

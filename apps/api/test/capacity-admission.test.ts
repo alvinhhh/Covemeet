@@ -7,6 +7,7 @@ import { createApp } from "../src/server.js";
 import type { Media } from "../src/media.js";
 import { MemoryStore, type Participant } from "../src/store.js";
 import { occupiesMeetingSeat } from "../src/meeting-limits.js";
+import { RecordingService } from "../src/recordings.js";
 
 // Full application-state acceptance (real password work, four requests at a time):
 // COVEMEET_CAPACITY_ACCEPTANCE=1 node --import tsx --test apps/api/test/capacity-admission.test.ts
@@ -207,6 +208,70 @@ test("shared-NAT join budget caps fresh guests without consuming host moderation
   const admitted = await f.action(firstId, "admit");
   assert.equal(admitted.statusCode, 200, admitted.body);
   assert.equal((await f.store.get(f.code))!.participants.length, 122);
+});
+
+test("recording files keep moving while a control pass is stuck", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = await fixture(t, "meeting");
+  await f.store.change(f.code, (m) => {
+    m.recordings.push({ id: "unfinished", status: "encrypting", createdAt: 1 });
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const calls: string[] = [];
+  t.mock.method(RecordingService.prototype, "reconcile", async (m, phase) => {
+    assert.equal(m.code, f.code);
+    calls.push(phase);
+    if (phase === "capture") await gate;
+  });
+  try {
+    for (let i = 1; i <= 2; i++) {
+      t.mock.timers.tick(5000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(calls.filter((phase) => phase === "capture").length, 1);
+      assert.equal(calls.filter((phase) => phase === "files").length, i);
+    }
+  } finally {
+    release();
+  }
+});
+
+test("ending a full self-hosted webinar does not reread the meeting per viewer", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = await fixture(t, "webinar");
+  await f.store.change(f.code, (m) => {
+    const host = m.participants[0]!;
+    for (let i = 0; i < 1000; i++)
+      m.participants.push({
+        ...host,
+        id: `viewer-${i}`,
+        name: `Viewer ${i}`,
+        role: "viewer",
+        tokenHash: `viewer-session-${i}`,
+        audioAllowed: false,
+        videoAllowed: false,
+      });
+  });
+  const read = t.mock.method(f.store, "get");
+  const ended = await f.host.request("POST", `${f.base}/end`, {});
+  assert.equal(ended.statusCode, 200, ended.body);
+  assert.ok(read.mock.callCount() < 10, `Full room reads: ${read.mock.callCount()}`);
+  const room = (await f.store.get(f.code))!;
+  assert.equal(room.ended, true);
+  assert.equal(room.cleanupPending, false);
+  assert.equal(room.participants.length, 1001);
+  assert.ok(room.participants.every((p) => !p.enforcementPending));
+  await f.store.change(f.code, (m) => {
+    for (const p of m.participants) p.expiresAt = Date.now() - 1;
+  });
+  read.mock.resetCalls();
+  t.mock.timers.tick(5000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(read.mock.callCount() < 10, "Expiry repeated media teardown for every viewer");
+  const expired = (await f.store.get(f.code))!;
+  assert.equal(expired.participants.length, 1001);
+  assert.ok(expired.participants.every((p) => p.status === "left" && !p.enforcementPending));
+  assert.deepEqual(expired.participants.map((p) => p.mediaVersion), room.participants.map((p) => p.mediaVersion));
 });
 
 test("password backpressure remains bounded while host termination fences all in-flight joins", async (t) => {

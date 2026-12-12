@@ -48,6 +48,7 @@ export type RecorderClient = Pick<
   "startRoomCompositeEgress" | "stopEgress" | "listEgress"
 >;
 export const retentionMs = 7 * 86400000;
+export const completedOutputWaitMs = 5 * 60_000;
 const ownedChunkSize = 1024 * 1024;
 const encryptedSize = (rawBytes: number) =>
   93 + rawBytes + Math.ceil(rawBytes / ownedChunkSize) * 25;
@@ -195,6 +196,48 @@ export class RecordingService {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
+  private async failOutput(
+    r: Recording,
+    lock: RecordingLock,
+    error: string,
+    cleanupRaw = true,
+  ) {
+    await lock.change((state) => {
+      const row = state.recordings.find((entry) => entry.id === r.id)!;
+      row.status = "failed";
+      row.autoLinkPending = false;
+      if (cleanupRaw) row.rawCleanupPending = true;
+      else delete row.rawCleanupPending;
+      row.error = error;
+    });
+  }
+  private reportedOutput(info: EgressInfo, r: Recording): {
+    reportedBytes?: string;
+    error?: string;
+  } {
+    // Responses without file results proceed to file recovery, which also
+    // rejects an empty spool. Reported results must identify the exact output.
+    if (!info.fileResults.length) return {};
+    const expected = `${this.config.egressFileRoot}/raw/${r.id}.mp4`;
+    const results = info.fileResults.filter(
+      (output) => output.filename === expected || output.location === expected,
+    );
+    if (results.length !== 1)
+      return { error: "Recording output could not be verified" };
+    if (results[0]!.size <= 0n)
+      return { error: "Recording output is incomplete" };
+    return { reportedBytes: results[0]!.size.toString() };
+  }
+  private async completedOutputError(info: EgressInfo, r: Recording) {
+    const output = this.reportedOutput(info, r);
+    if (output.error || !output.reportedBytes) return output.error;
+    const raw = await lstat(this.file(r, true));
+    if (!raw.isFile()) return "Recording output is not a regular file";
+    if (!raw.size) return "Recording output is empty";
+    if (output.reportedBytes !== raw.size.toString())
+      return "Recording output is incomplete";
+    return undefined;
+  }
   private attemptFile(r: Recording, attempt: RecordingStorageAttempt) {
     return this.file({ ...r, ciphertextId: attempt.id });
   }
@@ -323,6 +366,10 @@ export class RecordingService {
           ),
         );
         const raw = await lstat(this.file(row, true));
+        if (raw.isFile() && !raw.size) {
+          await this.failOutput(row, lock, "Recording output is empty");
+          return;
+        }
         if (
           !raw.isFile() ||
           raw.size > this.config.recordingMaxBytes ||
@@ -881,6 +928,17 @@ export class RecordingService {
     if (m.hosted?.erasureRequested && !r.storage) return;
     if (r.rawCleanupPending) {
       await lock.check();
+      if (
+        this.config.edition === "self-hosted" &&
+        !m.hosted?.billingOwnerId
+      ) {
+        await this.directories();
+        try {
+          if (!(await lstat(this.file(r, true))).isFile()) return;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
       await this.removeFile(this.file(r, true));
       if (r.storage && !(await this.cleanupStorage(m, r, lock))) return;
       await lock.change((state) => {
@@ -948,9 +1006,57 @@ export class RecordingService {
     if (m.hosted?.billingOwnerId)
       throw new Error("Recording storage inventory is unavailable");
     if (!r.metadata) {
-      const raw = await lstat(this.file(r, true));
-      if (!raw.isFile() || raw.size > this.config.recordingMaxBytes)
+      let raw;
+      try {
+        raw = await lstat(this.file(r, true));
+      } catch (error) {
+        if (
+          (error as NodeJS.ErrnoException).code === "ENOENT" &&
+          this.config.edition === "self-hosted" &&
+          r.completedOutput &&
+          Date.now() - r.completedOutput.confirmedAt >= completedOutputWaitMs
+        ) {
+          await this.failOutput(
+            r,
+            lock,
+            "Recording output was not found after the recovery period",
+          );
+          return;
+        }
+        throw error;
+      }
+      if (!raw.isFile() || raw.size > this.config.recordingMaxBytes) {
+        if (this.config.edition === "self-hosted") {
+          await this.failOutput(
+            r,
+            lock,
+            raw.isFile()
+              ? "Recording output exceeded the file-size limit"
+              : "Recording output is not a regular file",
+            raw.isFile(),
+          );
+          return;
+        }
         throw new Error("Recording spool is not a bounded regular file");
+      }
+      const expected = r.completedOutput?.reportedBytes;
+      if (expected && expected !== raw.size.toString()) {
+        // A recovering mount may expose the filename before the last block.
+        // Never release a download or unlink partial data during this window.
+        if (
+          this.config.edition === "self-hosted" &&
+          r.completedOutput &&
+          raw.size < Number(expected) &&
+          Number(expected) <= this.config.recordingMaxBytes &&
+          Date.now() - r.completedOutput.confirmedAt < completedOutputWaitMs
+        ) return;
+        await this.failOutput(r, lock, "Recording output is incomplete");
+        return;
+      }
+      if (!raw.size) {
+        await this.failOutput(r, lock, "Recording output is empty");
+        return;
+      }
       await lock.check();
       // A disconnected old worker can finish only its own immutable attempt.
       // Never overwrite ciphertext whose database commit may have succeeded.
@@ -1079,17 +1185,58 @@ export class RecordingService {
                 throw error;
               }
               if (terminalStatuses.includes(info.status)) {
+                let outputError: string | undefined;
+                const recoverCompletedOutput =
+                  this.config.edition === "self-hosted" &&
+                  !m.hosted?.billingOwnerId;
+                let reportedBytes: string | undefined;
+                if (info.status === EgressStatus.EGRESS_COMPLETE) {
+                  try {
+                    if (recoverCompletedOutput) {
+                      const output = this.reportedOutput(info, r);
+                      outputError = output.error;
+                      reportedBytes = output.reportedBytes;
+                    } else {
+                      outputError = await this.completedOutputError(info, r);
+                    }
+                  } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+                      throw error;
+                    // A missing shared spool is not proof that a stopped
+                    // recorder produced an empty file. Keep it queued for a
+                    // fresh terminal result and filesystem check.
+                    await lock.change((state) => {
+                      const row = state.recordings.find(
+                        (entry) => entry.id === r!.id,
+                      )!;
+                      row.status = "stopping";
+                      row.error = "Recording output is not available; retrying";
+                    });
+                    return;
+                  }
+                }
                 await lock.change((state) => {
                   const row = state.recordings.find(
                     (entry) => entry.id === r!.id,
                   )!;
-                  if (info.status === EgressStatus.EGRESS_COMPLETE)
+                  if (
+                    info.status === EgressStatus.EGRESS_COMPLETE &&
+                    !outputError
+                  ) {
                     row.status = "encrypting";
-                  else {
+                    if (recoverCompletedOutput)
+                      row.completedOutput ??= {
+                        confirmedAt: Date.now(),
+                        ...(reportedBytes ? { reportedBytes } : {}),
+                      };
+                    delete row.error;
+                  } else {
                     row.status = "failed";
                     row.autoLinkPending = false;
                     row.rawCleanupPending = true;
-                    if (info.error?.includes("Start signal not received")) {
+                    if (outputError) {
+                      row.error = outputError;
+                    } else if (info.error?.includes("Start signal not received")) {
                       row.error = "No published media was available to record";
                     } else if (info.error?.includes("websocket url timeout reached")) {
                       row.error = "The recorder timed out during startup. Try starting it again.";

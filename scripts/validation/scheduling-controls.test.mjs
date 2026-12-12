@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer as createPortProbe } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -12,6 +13,20 @@ delete process.env.PWDEBUG;
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const output = process.env.SCHEDULING_CONTROLS_OUTPUT;
 if (output) assert.ok(path.isAbsolute(output));
+
+async function loopbackPort() {
+  const probe = createPortProbe();
+  try {
+    await new Promise((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", resolve);
+    });
+    return probe.address().port;
+  } finally {
+    if (probe.listening)
+      await new Promise((resolve, reject) => probe.close(error => error ? reject(error) : resolve()));
+  }
+}
 
 function ownedFsModule(url, base) {
   if (url.origin !== base || !url.pathname.startsWith("/@fs/")) return false;
@@ -92,7 +107,10 @@ test("scheduling controls have exact labels and keyboard focus", { skip: process
     assert.deepEqual(report.cleanupErrors, [], "Owned browser/server cleanup must complete");
   });
   try {
-    server = await createServer({ root: path.join(root, "apps/web"), configFile: path.join(root, "apps/web/vite.config.ts"), logLevel: "silent", server: { host: "127.0.0.1", port: 0, strictPort: true } });
+    stage = "Vite startup";
+    const port = await loopbackPort();
+    await checkAbort();
+    server = await createServer({ root: path.join(root, "apps/web"), configFile: path.join(root, "apps/web/vite.config.ts"), logLevel: "silent", server: { host: "127.0.0.1", port, strictPort: true } });
     await checkAbort();
     await server.listen();
     await checkAbort();
@@ -141,8 +159,9 @@ test("scheduling controls have exact labels and keyboard focus", { skip: process
     });
     page = await context.newPage(); page.setDefaultTimeout(8000);
     page.on("pageerror", error => report.errors.push(error.message));
+    stage = "initial Vite navigation";
+    await page.goto(base, { waitUntil: "domcontentloaded", timeout: 20000 });
     stage = "create controls";
-    await page.goto(base);
     await button("Schedule meeting").click();
     for (const name of ["Meeting title", "Host name", "Meeting password", "Time zone", "Creation key", "Start time", "End time"]) assert.equal(await label(name).count(), 1, name);
     await label("Meeting type").selectOption("meeting");

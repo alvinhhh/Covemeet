@@ -7,6 +7,7 @@ import { request as httpRequest } from "node:http";
 import {
   access,
   chmod,
+  lstat,
   readdir,
   symlink,
   mkdir,
@@ -31,10 +32,19 @@ import {
   type RecordingContext,
   type KeyProvider,
 } from "@meeting-platform/recording";
-import { EgressInfo, EgressStatus } from "livekit-server-sdk";
+import {
+  EncodedFileOutput,
+  EgressInfo,
+  EgressStatus,
+  RoomCompositeEgressRequest,
+} from "livekit-server-sdk";
 import { loadConfig } from "../src/config.js";
 import { createApp } from "../src/server.js";
-import { RecordingService, type RecorderClient } from "../src/recordings.js";
+import {
+  completedOutputWaitMs,
+  RecordingService,
+  type RecorderClient,
+} from "../src/recordings.js";
 import { MemoryStore, type Meeting, type Recording } from "../src/store.js";
 import { digest, HttpError } from "../src/security.js";
 import type { Media } from "../src/media.js";
@@ -2178,16 +2188,428 @@ test("recording configuration rejects invalid keyrings and production HTTP objec
   );
 });
 
-function completedRecorder(): RecorderClient {
-  return {
-    listEgress: async () => [
+function completedRecorder(info?: EgressInfo): RecorderClient {
+  const completed =
+    info ??
+    new EgressInfo({
+      egressId: "test-egress-id",
+      status: EgressStatus.EGRESS_COMPLETE,
+    });
+  const recorder = {
+    listEgress: async () => [completed],
+    stopEgress: async () => completed,
+  } as unknown as RecorderClient;
+  recorder.startRoomCompositeEgress = async (room, output) => {
+    assert.ok(output instanceof EncodedFileOutput);
+    return new EgressInfo({
+      egressId: "replacement-egress-id",
+      roomName: room,
+      status: EgressStatus.EGRESS_ACTIVE,
+      request: {
+        case: "roomComposite",
+        value: new RoomCompositeEgressRequest({ fileOutputs: [output] }),
+      },
+    });
+  };
+  return recorder;
+}
+
+test("completed recorder rejects empty or inconsistent output before encryption", async (t) => {
+  for (const scenario of [
+    "empty",
+    "truncated",
+    "larger-than-reported",
+    "wrong-file",
+    "duplicate-file",
+  ] as const) {
+    await t.test(scenario, async (t) => {
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ["Date"], now });
+      const f = await fixture(t, "recording");
+      await f.store.change(f.meeting.code, (meeting) => {
+        delete meeting.recordings[0]!.metadata;
+        meeting.recordings[0]!.autoLinkPending = true;
+      });
+      if (scenario === "empty") await writeFile(f.raw, Buffer.alloc(0));
+      const filename = `${f.config.egressFileRoot}/raw/${f.recording.id}.mp4`;
+      const file = {
+        filename: scenario === "wrong-file" ? `${filename}.other` : filename,
+        size: BigInt(f.plaintext.length +
+          (scenario === "truncated" ? 1 : scenario === "larger-than-reported" ? -1 : 0)),
+      };
+      const info = new EgressInfo({
+        egressId: "test-egress-id",
+        status: EgressStatus.EGRESS_COMPLETE,
+        fileResults:
+          scenario === "empty"
+            ? []
+            : scenario === "duplicate-file"
+              ? [file, file]
+              : [file],
+      });
+      const service = new RecordingService(
+        f.config,
+        f.store,
+        f.mail,
+        completedRecorder(info),
+      );
+      await service.reconcile((await f.store.get(f.meeting.code))!);
+      if (scenario === "truncated") {
+        const pending = (await f.store.get(f.meeting.code))!.recordings[0]!;
+        assert.equal(pending.status, "encrypting");
+        assert.equal(pending.completedOutput?.confirmedAt, now);
+        assert.equal(pending.rawCleanupPending, undefined);
+        assert.equal(pending.metadata, undefined);
+        assert.equal(f.emails.length, 0);
+        t.mock.timers.tick(completedOutputWaitMs);
+        await service.reconcile((await f.store.get(f.meeting.code))!, "files");
+      }
+      const row = (await f.store.get(f.meeting.code))!.recordings[0]!;
+      assert.equal(row.status, "failed");
+      assert.equal(row.metadata, undefined);
+      assert.equal(row.autoLinkPending, false);
+      assert.match(row.error!, /Recording output/);
+      assert.equal(f.emails.length, 0);
+      await assert.rejects(
+        service.link(f.meeting, row.id),
+        (error) => error instanceof HttpError && error.status === 409,
+      );
+    });
+  }
+});
+
+test("completed recorder accepts a nonempty file matching its reported size", async (t) => {
+  const f = await fixture(t, "recording");
+  await f.store.change(f.meeting.code, (meeting) => {
+    delete meeting.recordings[0]!.metadata;
+  });
+  const service = new RecordingService(
+    f.config,
+    f.store,
+    f.mail,
+    completedRecorder(
       new EgressInfo({
         egressId: "test-egress-id",
         status: EgressStatus.EGRESS_COMPLETE,
+        fileResults: [
+          {
+            filename: `${f.config.egressFileRoot}/raw/${f.recording.id}.mp4`,
+            size: BigInt(f.plaintext.length),
+          },
+        ],
       }),
+    ),
+  );
+  await service.reconcile((await f.store.get(f.meeting.code))!);
+  const row = (await f.store.get(f.meeting.code))!.recordings[0]!;
+  assert.equal(row.status, "ready");
+  assert.equal(row.metadata.plaintextBytes, f.plaintext.length);
+});
+
+test("encryption recovery rejects an empty spool without publishing it", async (t) => {
+  const f = await fixture(t, "encrypting");
+  await f.store.change(f.meeting.code, (meeting) => {
+    delete meeting.recordings[0]!.metadata;
+  });
+  await writeFile(f.raw, Buffer.alloc(0));
+  await f.service.reconcile((await f.store.get(f.meeting.code))!);
+  const row = (await f.store.get(f.meeting.code))!.recordings[0]!;
+  assert.equal(row.status, "failed");
+  assert.equal(row.metadata, undefined);
+  assert.equal(row.autoLinkPending, false);
+  assert.equal(row.error, "Recording output is empty");
+});
+
+test("completed recorder recovers a reappearing spool after restart without Egress history", async (t) => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const f = await fixture(t, "recording");
+  await f.store.change(f.meeting.code, (meeting) => {
+    delete meeting.recordings[0]!.metadata;
+  });
+  await unlink(f.raw);
+  const info = new EgressInfo({
+    egressId: "test-egress-id",
+    status: EgressStatus.EGRESS_COMPLETE,
+    fileResults: [
+      {
+        location: `${f.config.egressFileRoot}/raw/${f.recording.id}.mp4`,
+        size: BigInt(f.plaintext.length),
+      },
     ],
-  } as unknown as RecorderClient;
-}
+  });
+  const service = new RecordingService(
+    f.config,
+    f.store,
+    f.mail,
+    completedRecorder(info),
+  );
+  await service.reconcile((await f.store.get(f.meeting.code))!);
+  let row = (await f.store.get(f.meeting.code))!.recordings[0]!;
+  assert.equal(row.status, "encrypting");
+  assert.equal(row.metadata, undefined);
+  assert.deepEqual(row.completedOutput, {
+    confirmedAt: now,
+    reportedBytes: f.plaintext.length.toString(),
+  });
+  const restartedStore = new MemoryStore();
+  await restartedStore.create(
+    JSON.parse(JSON.stringify(await f.store.get(f.meeting.code))),
+  );
+  const recorder = completedRecorder();
+  recorder.listEgress = async () => {
+    throw new Error("Egress history expired");
+  };
+  const restarted = new RecordingService(
+    f.config,
+    restartedStore,
+    f.mail,
+    recorder,
+  );
+  for (const length of [0, Math.floor(f.plaintext.length / 2)]) {
+    await writeFile(f.raw, f.plaintext.subarray(0, length), { mode: 0o600 });
+    await restarted.reconcile((await restartedStore.get(f.meeting.code))!, "files");
+    row = (await restartedStore.get(f.meeting.code))!.recordings[0]!;
+    assert.equal(row.status, "encrypting");
+    assert.equal(row.completedOutput?.confirmedAt, now);
+    assert.equal(row.metadata, undefined);
+    assert.equal(row.rawCleanupPending, undefined);
+    assert.equal(f.emails.length, 0);
+  }
+  t.mock.timers.tick(completedOutputWaitMs - 1);
+  await writeFile(f.raw, f.plaintext, { mode: 0o600 });
+  await restarted.reconcile((await restartedStore.get(f.meeting.code))!);
+  row = (await restartedStore.get(f.meeting.code))!.recordings[0]!;
+  assert.equal(row.status, "ready");
+  assert.equal(row.error, undefined);
+  assert.equal(row.metadata.plaintextBytes, f.plaintext.length);
+  assert.equal(row.completedOutput!.confirmedAt, now);
+});
+
+test("confirmed missing self-hosted output expires after restart and permits another recording", async (t) => {
+  for (const reported of [true, false]) {
+    await t.test(reported ? "reported output" : "legacy output", async (t) => {
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ["Date"], now });
+      const f = await fixture(t, "recording");
+      await f.store.change(f.meeting.code, (meeting) => {
+        delete meeting.recordings[0]!.metadata;
+        meeting.recordings[0]!.autoLinkPending = true;
+      });
+      await unlink(f.raw);
+      const info = new EgressInfo({
+        egressId: "test-egress-id",
+        status: EgressStatus.EGRESS_COMPLETE,
+        fileResults: reported
+          ? [
+              {
+                filename: `${f.config.egressFileRoot}/raw/${f.recording.id}.mp4`,
+                size: BigInt(f.plaintext.length),
+              },
+            ]
+          : [],
+      });
+      const service = new RecordingService(
+        f.config,
+        f.store,
+        f.mail,
+        completedRecorder(info),
+      );
+      await service.reconcile((await f.store.get(f.meeting.code))!);
+      const restartedStore = new MemoryStore();
+      await restartedStore.create(
+        JSON.parse(JSON.stringify(await f.store.get(f.meeting.code))),
+      );
+      const recorder = completedRecorder();
+      recorder.listEgress = async () => [];
+      const restarted = new RecordingService(
+        f.config,
+        restartedStore,
+        f.mail,
+        recorder,
+      );
+      t.mock.timers.tick(completedOutputWaitMs - 1);
+      await restarted.reconcile(
+        (await restartedStore.get(f.meeting.code))!,
+        "files",
+      );
+      let current = (await restartedStore.get(f.meeting.code))!;
+      assert.equal(current.recordings[0]!.status, "encrypting");
+      assert.equal(current.recordings[0]!.completedOutput!.confirmedAt, now);
+      t.mock.timers.tick(1);
+      await restarted.reconcile(current, "files");
+      current = (await restartedStore.get(f.meeting.code))!;
+      const row = current.recordings[0]!;
+      assert.equal(row.status, "failed");
+      assert.equal(row.metadata, undefined);
+      assert.equal(row.autoLinkPending, false);
+      assert.equal(
+        row.error,
+        "Recording output was not found after the recovery period",
+      );
+      await restarted.reconcileDelivery(current);
+      assert.equal(f.emails.length, 0);
+      await assert.rejects(
+        restarted.link(current, row.id),
+        (error) => error instanceof HttpError && error.status === 409,
+      );
+      await restarted.start(current);
+      current = (await restartedStore.get(f.meeting.code))!;
+      assert.equal(current.recordings.length, 2);
+      assert.equal(current.recordings[1]!.status, "recording");
+    });
+  }
+});
+
+test("missing Egress history never starts a self-hosted output recovery deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t, "recording");
+  await f.store.change(f.meeting.code, (meeting) => {
+    delete meeting.recordings[0]!.metadata;
+  });
+  await unlink(f.raw);
+  const recorder = completedRecorder();
+  recorder.listEgress = async () => [];
+  const service = new RecordingService(f.config, f.store, f.mail, recorder);
+  await service.reconcile((await f.store.get(f.meeting.code))!);
+  t.mock.timers.tick(completedOutputWaitMs * 2);
+  await service.reconcile((await f.store.get(f.meeting.code))!);
+  const current = (await f.store.get(f.meeting.code))!;
+  assert.equal(current.recordings[0]!.status, "stopping");
+  assert.equal(current.recordings[0]!.completedOutput, undefined);
+  await assert.rejects(
+    service.start(current),
+    (error) => error instanceof HttpError && error.status === 409,
+  );
+});
+
+test("hosted output recovery does not use the self-hosted deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t, "recording");
+  await f.store.change(f.meeting.code, (meeting) => {
+    delete meeting.recordings[0]!.metadata;
+  });
+  await unlink(f.raw);
+  const service = new RecordingService(
+    { ...f.config, edition: "hosted" },
+    f.store,
+    f.mail,
+    completedRecorder(),
+  );
+  await service.reconcile((await f.store.get(f.meeting.code))!);
+  t.mock.timers.tick(completedOutputWaitMs * 2);
+  await service.reconcile((await f.store.get(f.meeting.code))!);
+  const row = (await f.store.get(f.meeting.code))!.recordings[0]!;
+  assert.equal(row.status, "encrypting");
+  assert.equal(row.completedOutput, undefined);
+});
+
+test("completed output deadline preserves a committed encrypted recovery copy", async (t) => {
+  const f = await fixture(t, "encrypting");
+  await unlink(f.raw);
+  await f.store.change(f.meeting.code, (meeting) => {
+    meeting.recordings[0]!.completedOutput = {
+      confirmedAt: Date.now() - completedOutputWaitMs,
+      reportedBytes: f.plaintext.length.toString(),
+    };
+  });
+  await f.service.reconcile((await f.store.get(f.meeting.code))!);
+  const row = (await f.store.get(f.meeting.code))!.recordings[0]!;
+  assert.equal(row.status, "ready");
+  assert.equal(row.metadata.plaintextBytes, f.plaintext.length);
+});
+
+test("confirmed invalid self-hosted spools fail without blocking another recording", async (t) => {
+  for (const kind of ["oversized", "directory", "symlink"] as const) {
+    await t.test(kind, async (t) => {
+      const f = await fixture(t, "encrypting");
+      const originalCiphertext = await readFile(f.encrypted);
+      await f.store.change(f.meeting.code, (meeting) => {
+        const row = meeting.recordings[0]!;
+        delete row.metadata;
+        row.completedOutput = { confirmedAt: Date.now() };
+        row.autoLinkPending = true;
+      });
+      const target = path.join(f.config.recordingDir, "preserved.mp4");
+      if (kind === "oversized") {
+        f.config.recordingMaxBytes = f.plaintext.length - 1;
+      } else {
+        await unlink(f.raw);
+        if (kind === "directory") await mkdir(f.raw);
+        else {
+          await writeFile(target, "preserved", { mode: 0o600 });
+          await symlink(target, f.raw);
+        }
+      }
+      const service = new RecordingService(
+        f.config,
+        f.store,
+        f.mail,
+        completedRecorder(),
+      );
+      await service.reconcile((await f.store.get(f.meeting.code))!);
+      let current = (await f.store.get(f.meeting.code))!;
+      const row = current.recordings[0]!;
+      assert.equal(row.status, "failed");
+      assert.equal(row.metadata, undefined);
+      assert.equal(row.autoLinkPending, false);
+      assert.equal(!!row.rawCleanupPending, kind === "oversized");
+      assert.equal(
+        row.error,
+        kind === "oversized"
+          ? "Recording output exceeded the file-size limit"
+          : "Recording output is not a regular file",
+      );
+      await service.reconcileDelivery(current);
+      assert.equal(f.emails.length, 0);
+      await service.reconcile(current);
+      if (kind === "oversized")
+        await assert.rejects(access(f.raw), { code: "ENOENT" });
+      else {
+        const raw = await lstat(f.raw);
+        assert.equal(raw.isDirectory(), kind === "directory");
+        assert.equal(raw.isSymbolicLink(), kind === "symlink");
+        if (kind === "symlink")
+          assert.equal(await readFile(target, "utf8"), "preserved");
+      }
+      assert.deepEqual(await readFile(f.encrypted), originalCiphertext);
+      await service.start((await f.store.get(f.meeting.code))!);
+      current = (await f.store.get(f.meeting.code))!;
+      assert.equal(current.recordings[1]!.status, "recording");
+    });
+  }
+});
+
+test("failed-output cleanup preserves a replaced nonregular spool", async (t) => {
+  const f = await fixture(t, "failed");
+  const target = path.join(f.config.recordingDir, "preserved.mp4");
+  await writeFile(target, "preserved", { mode: 0o600 });
+  await unlink(f.raw);
+  await symlink(target, f.raw);
+  await f.store.change(f.meeting.code, (meeting) => {
+    delete meeting.recordings[0]!.metadata;
+    meeting.recordings[0]!.rawCleanupPending = true;
+  });
+  await f.service.reconcile((await f.store.get(f.meeting.code))!);
+  assert.equal((await lstat(f.raw)).isSymbolicLink(), true);
+  assert.equal(await readFile(target, "utf8"), "preserved");
+  assert.equal(
+    (await f.store.get(f.meeting.code))!.recordings[0]!.rawCleanupPending,
+    true,
+  );
+});
+
+test("oversized raw spool does not invalidate committed encrypted recovery", async (t) => {
+  const f = await fixture(t, "encrypting");
+  const metadata = structuredClone(f.recording.metadata);
+  const ciphertext = await readFile(f.encrypted);
+  f.config.recordingMaxBytes = f.plaintext.length - 1;
+  await f.service.reconcile((await f.store.get(f.meeting.code))!);
+  const row = (await f.store.get(f.meeting.code))!.recordings[0]!;
+  assert.equal(row.status, "ready");
+  assert.deepEqual(row.metadata, metadata);
+  assert.deepEqual(await readFile(f.encrypted), ciphertext);
+});
 
 test("concurrent and stale reconciliations preserve the committed encryption attempt", async (t) => {
   const f = await fixture(t, "recording");

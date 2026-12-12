@@ -5,7 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type pg from "pg";
 import { GatewayPresence } from "../src/gateway-presence.js";
-import { PgStore, type Meeting } from "../src/store.js";
+import { maintenanceLimit, MemoryStore, PgStore, type Meeting, type MaintenanceWork } from "../src/store.js";
 
 // An explicitly selected disposable, socket-only cluster is required. This test
 // never reads DATABASE_URL or connects to an application's database.
@@ -87,6 +87,78 @@ async function fixture(t: TestContext) {
   await store.create(meeting);
   return { store, open, code, meeting, url };
 }
+
+test("maintenance scans page past completed history and find late work in ended rooms", { skip: !enabled }, async (t) => {
+  const { store, meeting, code } = await fixture(t);
+  const memory = new MemoryStore();
+  const ids: string[] = [];
+  const expected: Record<MaintenanceWork, string[]> = { control: [], files: [], delivery: [] };
+  const add = async (extra: Partial<Meeting>, ...work: MaintenanceWork[]) => {
+    const id = code + "-" + String(ids.length).padStart(3, "0");
+    const m = {
+      ...meeting, id, code: id, room: id, ended: true, cleanupPending: false,
+      participants: [], ...extra,
+    };
+    await store.create(m);
+    ids.push(id);
+    await memory.create(structuredClone(m));
+    for (const kind of work) expected[kind].push(id);
+  };
+  const recording = { id: "recovery", createdAt: 1, status: "ready" };
+  const guest = meeting.participants[0]!;
+  try {
+    for (let i = 0; i < 18; i++) {
+      await add({ ended: false }, "control");
+      await add({ recordings: [{ ...recording, status: "deleted" }] });
+      await add({ recordings: [{ ...recording, autoLinkPending: true }] }, "files", "delivery");
+    }
+    await add({ cleanupPending: true }, "control");
+    await add({ participants: [guest] }, "control");
+    await add({ participants: [{ ...guest, status: "left", auditReferenced: false }] }, "control");
+    await add({ participants: [{ ...guest, status: "kicked", enforcementPending: true }] }, "control");
+    await add({ recordings: [{ ...recording, status: "stopping" }] }, "control");
+    await add({ recordings: [{ ...recording, status: "encrypting" }] }, "files");
+    await add({ recordings: [{ ...recording, status: "failed", rawCleanupPending: true }] }, "files");
+    await add({ recordings: [{ ...recording, expiresAt: 1 }] }, "files", "delivery");
+    await add({ recordings: [recording] }, "files");
+    await add({ retentionPurgedAt: 1 });
+    for (const work of ["control", "files", "delivery"] as const) {
+      for (const source of [store, memory]) {
+        const seen: string[] = [];
+        let cursor = code;
+        const through = await source.maintenanceThrough(work);
+        assert.ok(through);
+        for (;;) {
+          const page = await source.maintenancePage(work, cursor, through);
+          assert.ok(page.length <= maintenanceLimit[work]);
+          const matches = page.filter((row) => row.code.startsWith(code + "-"));
+          seen.push(...matches.map((row) => row.code));
+          if (matches.length < maintenanceLimit[work]) break;
+          const next = matches.at(-1)!.code;
+          assert.ok(next > cursor && seen.length <= ids.length, "maintenance cursor must advance");
+          cursor = next;
+        }
+        assert.deepEqual(seen, expected[work], work);
+      }
+    }
+    const previous = await store.maintenanceThrough("delivery");
+    assert.ok(previous);
+    await add({ recordings: [{ ...recording, autoLinkPending: true }] }, "files", "delivery");
+    for (const source of [store, memory]) {
+      assert.deepEqual(await source.maintenancePage("delivery", previous, previous), []);
+      const next = await source.maintenanceThrough("delivery");
+      assert.equal(next, ids.at(-1));
+      assert.equal((await source.maintenancePage("delivery", previous, next!))[0]?.code, ids.at(-1));
+    }
+    await store.change(ids[1]!, (m) => { m.recordings = [{ ...recording, autoLinkPending: true }]; });
+    assert.equal((await store.maintenancePage("delivery", code, previous))[0]?.code, ids[1]);
+    await store.change(ids[1]!, (m) => { m.recordings = []; });
+    assert.equal((await store.maintenancePage("delivery", code, previous))[0]?.code, ids[2]);
+  } finally {
+    await store.pool.query("DELETE FROM meetings WHERE code = ANY($1::text[])", [ids]);
+    await memory.close();
+  }
+});
 
 test("PostgreSQL preserves every concurrent meeting mutation across independent stores", { skip: !enabled }, async (t) => {
   const { store, open, code } = await fixture(t);

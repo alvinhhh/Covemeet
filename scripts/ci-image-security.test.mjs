@@ -50,7 +50,7 @@ test("image scan retains every result, fails on findings/errors and verifies the
 test("reviewed source fingerprints match the declared file sets", () => {
   const repo = fileURLToPath(new URL("..", import.meta.url));
   for (const [files, expected] of [
-    [".dockerignore Dockerfile package.json package-lock.json apps/api packages", "473061a201af15f7f69a7b5068efe024df0e09a59193bda92ac1525f5e26c0f0"],
+    [".dockerignore Dockerfile package.json package-lock.json apps/api packages", "31d7f668a6a0f576e3b5c1d515948c498ac7314343a5811579dbde98bd8ecee1"],
     [".dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml", "8a5675767088e8be53bb4d7e2186362f6347ef39a8b6e88f2fa4bbc246b708b9"],
     [".dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml", "0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033"],
   ]) {
@@ -205,7 +205,7 @@ esac`,
   const env = {
     ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_GRYPE: path.join(bin, "grype"),
     SCAN_LOG: log,
-    SOURCE_DIGEST: "473061a201af15f7f69a7b5068efe024df0e09a59193bda92ac1525f5e26c0f0",
+    SOURCE_DIGEST: "31d7f668a6a0f576e3b5c1d515948c498ac7314343a5811579dbde98bd8ecee1",
   };
   const run = (extra = {}, target = "core=covemeet-core:generation-test") => spawnSync("bash", [script, target],
     { cwd: root, env: { ...env, ...extra }, encoding: "utf8" });

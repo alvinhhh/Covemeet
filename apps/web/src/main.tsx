@@ -41,8 +41,8 @@ import {
 import { Icon } from "./icons";
 import "./styles.css";
 import { brandLogo } from "./brand";
-import { scheduledMeetingPending } from "./scheduled-status";
-import { retryGuestJoin } from "./join-retry";
+import { observeMeetingPoll } from "./meeting-poll";
+import { retryGuestJoin, retryMediaGrant } from "./join-retry";
 import { recurringMeetingStatus, seriesCode, seriesJoinPath, seriesPollDelay, type SeriesStatus } from "./series-status";
 import { companySlug, routeBranding, seriesBranding } from "./team-branding";
 import { BrandingEditor } from "./branding";
@@ -928,46 +928,15 @@ function Meeting({
   }, [code, bootstrapping]);
   useEffect(() => {
     if (bootstrapping || hostError) return;
-    const controller = new AbortController();
-    let timeout: ReturnType<typeof setTimeout>;
-    async function poll() {
-      let nextPollMs = 2000;
-      try {
-        const data = await api<MeetingState>(
-          meetingPath(code, "/state"),
-          undefined,
-          undefined,
-          controller.signal,
-        );
-        if (controller.signal.aborted) return;
-        onAvailable();
-        setState((current) => newestMeetingState(current, data));
-        setError("");
-      } catch (e) {
-        if (controller.signal.aborted) return;
-        if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
-          onAvailable();
-          setNeedsJoin(true);
-          setState(undefined);
-        } else {
-          const pending = await scheduledMeetingPending(
-            config,
-            code,
-            e instanceof ApiError ? e.status : 0,
-            controller.signal,
-          );
-          if (controller.signal.aborted) return;
-          setError(pending ? "Meeting has not started" : messageOf(e));
-          if (pending) nextPollMs = 10000;
-        }
-      }
-      if (!controller.signal.aborted) timeout = setTimeout(poll, nextPollMs);
-    }
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timeout);
-    };
+    return observeMeetingPoll(code, config, {
+      available: onAvailable,
+      state: (data) => setState((current) => newestMeetingState(current, data)),
+      error: setError,
+      needsJoin: () => {
+        setNeedsJoin(true);
+        setState(undefined);
+      },
+    });
   }, [code, refresh, bootstrapping, hostError]);
   useEffect(() => {
     if (state && !canRequestAdmission(state)) setNeedsJoin(false);
@@ -1429,12 +1398,14 @@ function Conference({
   const [issuedCredentials, setCredentials] = useState<{
     token: string;
     url: string;
+    attempt: number;
     version: number;
     scope: string;
   }>();
   const mediaAllowed = participantMediaAllowed(state.me);
   const credentials =
     issuedCredentials?.version === state.me.mediaVersion &&
+    issuedCredentials.attempt === attempt &&
     issuedCredentials.scope === roomScope &&
     mediaAllowed
       ? issuedCredentials
@@ -1494,13 +1465,14 @@ function Conference({
     setCredentials(undefined);
     if (!config.mediaAvailable || !mediaAllowed) return;
     const controller = new AbortController();
-    api<{ token: string; url: string }>(
-      meetingPath(code, "/media"),
-      {},
-      undefined,
+    retryMediaGrant(
+      (signal) => api<{ token: string; url: string }>(
+        meetingPath(code, "/media"), {}, undefined, signal,
+      ),
       controller.signal,
     )
       .then((value) => {
+        if (controller.signal.aborted) return;
         const url = new URL(value.url, location.href);
         if (url.protocol === "http:") url.protocol = "ws:";
         if (url.protocol === "https:") url.protocol = "wss:";
@@ -1512,6 +1484,7 @@ function Conference({
         setCredentials({
           ...value,
           url: url.href,
+          attempt,
           version: state.me.mediaVersion,
           scope: roomScope,
         });

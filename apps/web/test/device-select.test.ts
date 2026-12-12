@@ -6,6 +6,8 @@ import {
   Room,
   RoomEvent,
   Track,
+  LocalAudioTrack,
+  LocalVideoTrack,
   type LocalTrackPublication,
 } from "livekit-client";
 import { DeviceCheck, deviceError } from "../src/device-check.tsx";
@@ -172,3 +174,113 @@ test("SDK device changes update the matching selection after unplug/fallback and
   room.emit(RoomEvent.ActiveDeviceChanged, "audioinput", "old-room-mic");
   assert.deepEqual(changes, ["replacement-mic", ""]);
 });
+
+for (const kind of ["audio", "video"] as const) {
+  for (const action of ["leave", "mute"] as const)
+    test(
+      `${kind}: ${action} during deferred capture cannot leave a late track active`,
+      { timeout: 3000 },
+      async () => {
+        const originals = ["navigator", "MediaStream"].map((key) =>
+          Object.getOwnPropertyDescriptor(globalThis, key),
+        );
+        class FakeStream {
+          constructor(readonly tracks: MediaStreamTrack[]) {}
+          getTracks() {
+            return this.tracks;
+          }
+        }
+        const native = (id: string) =>
+          Object.assign(new EventTarget(), {
+            id,
+            kind,
+            enabled: true,
+            muted: false,
+            readyState: "live",
+            getSettings: () => ({ deviceId: id }),
+            getConstraints: () => ({}),
+            applyConstraints: async () => {},
+            stop() {
+              this.readyState = "ended";
+            },
+          });
+        const entered = Promise.withResolvers<void>();
+        const permission = Promise.withResolvers<MediaStream>();
+        Object.defineProperty(globalThis, "navigator", {
+          configurable: true,
+          value: {
+            mediaDevices: {
+              getUserMedia: () => {
+                entered.resolve();
+                return permission.promise;
+              },
+            },
+          },
+        });
+        Object.defineProperty(globalThis, "MediaStream", {
+          configurable: true,
+          value: FakeStream,
+        });
+        const source = native("original");
+        const replacement = native("replacement");
+        const local =
+          kind === "audio"
+            ? new LocalAudioTrack(
+                source as unknown as MediaStreamTrack,
+                {},
+                false,
+              )
+            : new LocalVideoTrack(
+                source as unknown as MediaStreamTrack,
+                {},
+                false,
+              );
+        local.source =
+          kind === "audio" ? Track.Source.Microphone : Track.Source.Camera;
+        try {
+          if (action === "mute") await local.mute();
+          const switching =
+            action === "leave"
+              ? local.setDeviceId({ exact: "replacement" })
+              : local
+                  .setDeviceId({ exact: "replacement" })
+                  .then(() => local.unmute());
+          await entered.promise;
+          const muting = action === "mute" ? local.mute() : undefined;
+          if (action === "leave") {
+            local.stop();
+            assert.equal(source.readyState, "ended");
+          }
+          permission.resolve(
+            new FakeStream([
+              replacement as unknown as MediaStreamTrack,
+            ]) as unknown as MediaStream,
+          );
+          await Promise.all([switching, muting]);
+          if (action === "leave") {
+            assert.equal(
+              replacement.readyState,
+              "ended",
+              "late permission must not reopen capture after leaving or moving",
+            );
+            assert.equal(local.mediaStreamTrack.readyState, "ended");
+          } else {
+            assert.equal(local.isMuted, true);
+            assert.equal(
+              replacement.enabled,
+              false,
+              "mute requested during unmute must win after capture settles",
+            );
+            if (kind === "video") assert.equal(replacement.readyState, "ended");
+          }
+        } finally {
+          local.stop();
+          for (const [index, key] of ["navigator", "MediaStream"].entries()) {
+            if (originals[index])
+              Object.defineProperty(globalThis, key, originals[index]!);
+            else Reflect.deleteProperty(globalThis, key);
+          }
+        }
+      },
+    );
+}

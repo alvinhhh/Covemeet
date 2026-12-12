@@ -5,12 +5,58 @@ import {
   JOIN_ATTEMPTS,
   joinRetryDelay,
   retryGuestJoin,
+  retryMediaGrant,
   waitForJoinRetry,
 } from "../src/join-retry";
 
 const signal = () => new AbortController().signal;
 const busy = (delay?: number) =>
   new ApiError("Password verification is busy. Try again shortly.", 429, delay);
+
+test("media grants recover briefly without ignoring a retry deadline", async () => {
+  const delays: number[] = [];
+  const result = await retryMediaGrant(
+    async () => {
+      if (!delays.length) throw new ApiError("Unavailable", 503, 1200);
+      if (delays.length === 1) throw new TypeError("Connection lost");
+      return "fresh";
+    },
+    signal(),
+    async (ms) => { delays.push(ms); },
+    () => 0.5,
+  );
+  assert.equal(result, "fresh");
+  assert.deepEqual(delays, [1200, 1500]);
+  let attempts = 0;
+  await assert.rejects(retryMediaGrant(async () => {
+    attempts++;
+    throw new ApiError("Unavailable", 502);
+  }, signal(), async () => {}), /Unavailable/);
+  assert.equal(attempts, 3);
+});
+
+test("media retries stop on denied access, long throttles and changed room", async () => {
+  for (const status of [400, 401, 403, 404, 409, 429, 500]) {
+    let attempts = 0;
+    await assert.rejects(retryMediaGrant(async () => {
+      attempts++;
+      throw new ApiError("Denied", status, status === 429 ? 60000 : undefined);
+    }, signal(), async () => assert.fail("unexpected retry")), /Denied/);
+    assert.equal(attempts, 1);
+  }
+  const owner = new AbortController();
+  let attempts = 0;
+  await assert.rejects(retryMediaGrant(async () => {
+    attempts++;
+    throw new ApiError("Overloaded", 504);
+  }, owner.signal, async () => owner.abort()), { name: "AbortError" });
+  assert.equal(attempts, 1);
+  const late = new AbortController();
+  await assert.rejects(retryMediaGrant(async () => {
+    late.abort();
+    return "old token";
+  }, late.signal), { name: "AbortError" });
+});
 
 test("Retry-After accepts server seconds or HTTP dates and ignores invalid values", () => {
   const now = Date.parse("2026-12-11T12:00:00Z");

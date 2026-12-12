@@ -40,7 +40,8 @@ test(
     const password = randomBytes(18).toString("hex");
     let browser, hostContext, owned, hostCookie, hostSession;
     let stage = "browser startup",
-      captureCalls = 0;
+      captureCalls = 0,
+      realPolls = 0;
     const checks = [];
     const path = (tail) =>
       `/api/meetings/${encodeURIComponent(owned.code)}${tail}`;
@@ -261,7 +262,7 @@ test(
       await admit();
       const admitted = (await pageRequest(guest, "GET", "/state")).data;
       assert.equal(admitted.me.role, "participant");
-      stage = "voluntary leave and original invitation";
+      stage = "voluntary guest leave";
       await guest
         .getByRole("button", { name: "Leave meeting", exact: true })
         .click();
@@ -269,22 +270,28 @@ test(
         .getByRole("heading", { name: "You left the meeting", exact: true })
         .waitFor();
       const departedCookies = await guestContext.cookies(base.origin);
+      stage = "original invitation after leaving";
       await guest.goto(invitation);
+      stage = "request admission after leaving";
       await guest
         .getByRole("button", { name: "Request admission", exact: true })
         .click();
       await fillAdmission();
-      let realPolls = 0;
+      stage = "reentry form across three real state polls";
       const observed = (response) => {
         if (
           new URL(response.url()).pathname === path("/state") &&
+          response.request().method() === "GET" &&
           response.status() === 200
         )
           realPolls += 1;
       };
       guest.on("response", observed);
-      await until(() => realPolls >= 3);
-      guest.off("response", observed);
+      try {
+        await until(() => realPolls >= 3, 30000);
+      } finally {
+        guest.off("response", observed);
+      }
       assert.equal(
         await guest.getByLabel("Display name", { exact: true }).inputValue(),
         guestName,
@@ -447,11 +454,11 @@ test(
       );
       checks.push("banned and ended sessions expose no admission action");
       t.diagnostic(
-        JSON.stringify({ engine, browser: browser.version(), checks, captureCalls }),
+        JSON.stringify({ engine, browser: browser.version(), checks, captureCalls, realPolls }),
       );
     } catch (error) {
       t.diagnostic(
-        JSON.stringify({ stage, browser: browser?.version(), checks, captureCalls }),
+        JSON.stringify({ stage, engine, browser: browser?.version(), checks, captureCalls, realPolls }),
       );
       // Retain locator and assertion details without invitations or credentials.
       let detail = String(error?.message ?? error);

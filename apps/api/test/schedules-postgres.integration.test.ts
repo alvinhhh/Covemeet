@@ -66,9 +66,15 @@ async function fixture(t: TestContext) {
       await cleanup.end();
     }
   });
-  const request = (index: number, path: string, payload: object, cookie = "") =>
+  const request = (
+    index: number,
+    path: string,
+    payload: object,
+    cookie = "",
+    method: "POST" | "PATCH" = "POST",
+  ) =>
     apps[index]!.inject({
-      method: "POST",
+      method,
       url: path,
       headers: { origin, "x-requested-with": "MeetingPlatform", cookie },
       payload,
@@ -175,6 +181,49 @@ test(
       [competing.id],
     );
     assert.equal(rows.rows[0].count, final!.status === "started" ? 1 : 0);
+
+    const editable = await create(),
+      now = Date.now();
+    const editRace = await Promise.all([
+      request(
+        0,
+        `/api/schedules/${editable.id}/start`,
+        { expectedRevision: 1, requestId: randomUUID() },
+        editable.cookie,
+      ),
+      request(
+        1,
+        `/api/schedules/${editable.id}`,
+        {
+          title: "Edited schedule",
+          hostName: "Host",
+          mode: "meeting",
+          startsAt: new Date(now - 1000).toISOString(),
+          endsAt: new Date(now + 600000).toISOString(),
+          timeZone: "UTC",
+          expectedRevision: 1,
+        },
+        editable.cookie,
+        "PATCH",
+      ),
+    ]);
+    assert.deepEqual(editRace.map((r) => r.statusCode).sort(), [200, 409]);
+    const edited = (await stores[1]!.getSchedule(editable.id))!;
+    assert.equal(edited.revision, 2);
+    assert.equal(
+      edited.status,
+      editRace[0]!.statusCode === 200 ? "started" : "scheduled",
+    );
+    const created = await stores[0]!.pool.query(
+      "SELECT data FROM meetings WHERE data->>'scheduleId'=$1",
+      [editable.id],
+    );
+    assert.equal(created.rows.length, edited.status === "started" ? 1 : 0);
+    if (edited.status === "started") {
+      assert.equal(edited.title, "PostgreSQL schedule");
+      assert.equal(created.rows[0].data.code, edited.meetingCode);
+      assert.equal(created.rows[0].data.title, edited.title);
+    } else assert.equal(edited.title, "Edited schedule");
   },
 );
 

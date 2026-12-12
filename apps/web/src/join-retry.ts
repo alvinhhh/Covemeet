@@ -42,6 +42,35 @@ export function waitForJoinRetry(
   });
 }
 
+// Requesting another short-lived token for an admitted participant never
+// joins them twice. Limit recovery to this read-only operation.
+export async function retryMediaGrant<T>(
+  request: (signal: AbortSignal) => Promise<T>,
+  signal: AbortSignal,
+  wait = waitForJoinRetry,
+  random = Math.random,
+): Promise<T> {
+  for (let retry = 0; ; retry++) {
+    signal.throwIfAborted();
+    try {
+      const result = await request(signal);
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (retry >= 2) throw error;
+      const transient = error instanceof ApiError
+        ? [429, 502, 503, 504].includes(error.status)
+        : error instanceof TypeError;
+      if (!transient) throw error;
+      const base = 500 * 2 ** retry;
+      const retryAfter = error instanceof ApiError ? error.retryAfterMs ?? 0 : 0;
+      if (retryAfter > MAX_DELAY_MS) throw error;
+      await wait(Math.max(retryAfter, Math.ceil(base * (1 + random()))), signal);
+    }
+  }
+}
+
 // Retry only explicit throttling. A failed network request may already have
 // created a session, so uncertainty never triggers another password attempt.
 export async function retryGuestJoin<T>(

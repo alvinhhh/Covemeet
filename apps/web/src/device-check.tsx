@@ -59,6 +59,41 @@ export function deviceError(error: unknown, kind: "audio" | "video") {
   }
 }
 
+export function observePreviewDevices(
+  media:
+    | Pick<
+        MediaDevices,
+        "enumerateDevices" | "addEventListener" | "removeEventListener"
+      >
+    | undefined,
+  receive: (devices: MediaDeviceInfo[]) => void,
+) {
+  let active = true;
+  let revision = 0;
+  const refresh = () => {
+    const requested = ++revision;
+    void media
+      ?.enumerateDevices()
+      .then((devices) => {
+        if (active && requested === revision)
+          receive(
+            devices.filter(
+              (device) => device.kind !== "audiooutput" && device.deviceId,
+            ),
+          );
+      })
+      .catch(() => {
+        /* Default inputs remain usable if enumeration is unavailable. */
+      });
+  };
+  refresh();
+  media?.addEventListener("devicechange", refresh);
+  return () => {
+    active = false;
+    media?.removeEventListener("devicechange", refresh);
+  };
+}
+
 function useTestDevice(kind: "audio" | "video") {
   const [track, setTrack] = useState<LocalAudioTrack | LocalVideoTrack>();
   const [pending, setPending] = useState<false | "starting" | "stopping">(
@@ -169,30 +204,10 @@ export function DeviceCheck({
   const video = useRef<HTMLVideoElement>(null);
   const context = useRef<AudioContext | undefined>(undefined);
 
-  useEffect(() => {
-    let active = true;
-    const media = navigator.mediaDevices;
-    const refresh = () =>
-      void media
-        ?.enumerateDevices()
-        .then((value) => {
-          if (active)
-            setDevices(
-              value.filter(
-                (device) => device.kind !== "audiooutput" && device.deviceId,
-              ),
-            );
-        })
-        .catch(() => {
-          /* Default inputs remain usable if enumeration is unavailable. */
-        });
-    refresh();
-    media?.addEventListener("devicechange", refresh);
-    return () => {
-      active = false;
-      media?.removeEventListener("devicechange", refresh);
-    };
-  }, [camera.track, microphone.track]);
+  useEffect(
+    () => observePreviewDevices(navigator.mediaDevices, setDevices),
+    [camera.track, microphone.track],
+  );
 
   useEffect(() => {
     if (!camera.track || !video.current) return;

@@ -141,6 +141,10 @@ export type Recording = {
   status: string;
   createdAt: number;
   egressId?: string;
+  completedOutput?: {
+    confirmedAt: number;
+    reportedBytes?: string;
+  };
   ciphertextId?: string;
   metadata?: any;
   tokenHash?: string;
@@ -512,6 +516,8 @@ export interface Store {
   ): Promise<Meeting[]>;
   byRoom(room: string): Promise<Meeting | null>;
   all(): Promise<Meeting[]>;
+  maintenanceThrough(work: MaintenanceWork): Promise<string | undefined>;
+  maintenancePage(work: MaintenanceWork, after: string, through: string): Promise<Meeting[]>;
   change<T>(code: string, fn: (m: Meeting) => Promise<T> | T): Promise<T>;
   readWhiteboard(
     code: string,
@@ -600,6 +606,41 @@ function stateTokenIndex(meeting: Meeting) {
   }
   for (const matches of byToken.values()) Object.freeze(matches);
   return byToken;
+}
+
+export type MaintenanceWork = "control" | "files" | "delivery";
+export const maintenanceLimit = { control: 8, files: 8, delivery: 4 } as const;
+
+// Ignore completed history without loading the room document into Node.
+// A room with expired sessions still needs a final sweep, and a late file
+// or password must remain discoverable even after the last guest leaves.
+const maintenanceWhere = {
+  control: `data->>'ended' IS DISTINCT FROM 'true'
+    OR data->>'cleanupPending' IS DISTINCT FROM 'false'
+    OR data ? 'hosted'
+    OR data @? '$.participants[*] ? (@.status == "admitted" || @.status == "waiting" || @.enforcementPending == true || exists(@.gatewayConnectionId) || (@.status == "left" && @.auditReferenced == false))'
+    OR data @? '$.recordings[*] ? (@.status == "starting" || @.status == "recording" || @.status == "stopping")'`,
+  files: `data ? 'hosted'
+    OR data @? '$.recordings[*] ? (@.rawCleanupPending == true || @.status == "encrypting" || @.status == "ready" || @.status == "deleting")'`,
+  delivery: `data @? '$.recordings[*] ? (@.autoLinkPending == true || exists(@.delivery.password) || exists(@.expiresAt))'`,
+};
+
+function needsMaintenance(work: MaintenanceWork, m: Meeting) {
+  if (m.retentionPurgedAt !== undefined) return false;
+  switch (work) {
+    case "control":
+      return !m.ended || m.cleanupPending !== false || !!m.hosted ||
+        m.participants.some((p) =>
+          p.status === "admitted" || p.status === "waiting" ||
+          p.enforcementPending || p.gatewayConnectionId ||
+          (p.status === "left" && p.auditReferenced === false)) ||
+        m.recordings.some((r) => ["starting", "recording", "stopping"].includes(r.status));
+    case "files":
+      return !!m.hosted || m.recordings.some((r) =>
+        r.rawCleanupPending || ["encrypting", "ready", "deleting"].includes(r.status));
+    case "delivery":
+      return m.recordings.some((r) => r.autoLinkPending || r.delivery?.password || r.expiresAt !== undefined);
+  }
 }
 
 const stateCacheEntryLimit = 16;
@@ -1050,6 +1091,9 @@ export class PgStore implements Store {
       CREATE INDEX IF NOT EXISTS meetings_billing_owner ON meetings ((data->'hosted'->>'billingOwnerId'));
       CREATE INDEX IF NOT EXISTS meetings_hosted_account ON meetings ((data->'hosted'->>'accountId'));
       CREATE INDEX IF NOT EXISTS meetings_retention_ended ON meetings(code) WHERE data->>'ended'='true' AND NOT (data ? 'retentionPurgedAt');
+      CREATE INDEX IF NOT EXISTS meetings_control_work ON meetings(code) WHERE NOT (data ? 'retentionPurgedAt') AND (${maintenanceWhere.control});
+      CREATE INDEX IF NOT EXISTS meetings_file_work ON meetings(code) WHERE NOT (data ? 'retentionPurgedAt') AND (${maintenanceWhere.files});
+      CREATE INDEX IF NOT EXISTS meetings_delivery_work ON meetings(code) WHERE NOT (data ? 'retentionPurgedAt') AND (${maintenanceWhere.delivery});
       CREATE TABLE IF NOT EXISTS whiteboards(
         meeting_code text NOT NULL REFERENCES meetings(code),
         scope text NOT NULL,
@@ -2632,6 +2676,23 @@ export class PgStore implements Store {
       (r) => r.data,
     );
   }
+  async maintenanceThrough(work: MaintenanceWork) {
+    const result = await this.pool.query<{ code: string }>(
+      `SELECT code FROM meetings
+       WHERE NOT (data ? 'retentionPurgedAt') AND (${maintenanceWhere[work]})
+       ORDER BY code DESC LIMIT 1`,
+    );
+    return result.rows[0]?.code;
+  }
+  async maintenancePage(work: MaintenanceWork, after: string, through: string) {
+    const result = await this.pool.query<{ data: Meeting }>(
+      `SELECT data FROM meetings WHERE code > $1 AND code <= $2
+       AND NOT (data ? 'retentionPurgedAt') AND (${maintenanceWhere[work]})
+       ORDER BY code LIMIT $3`,
+      [after, through, maintenanceLimit[work]],
+    );
+    return result.rows.map((r) => r.data);
+  }
   private async checkoutClient() {
     const client = await this.pool.connect();
     let failed = false;
@@ -3944,6 +4005,19 @@ export class MemoryStore implements Store {
   }
   async all() {
     return structuredClone([...this.data.values()]);
+  }
+  async maintenanceThrough(work: MaintenanceWork) {
+    let last: string | undefined;
+    for (const [code, room] of this.data)
+      if ((!last || code > last) && needsMaintenance(work, room)) last = code;
+    return last;
+  }
+  async maintenancePage(work: MaintenanceWork, after: string, through: string) {
+    return structuredClone([...this.data.keys()]
+      .filter((code) => code > after && code <= through && needsMaintenance(work, this.data.get(code)!))
+      .sort()
+      .slice(0, maintenanceLimit[work])
+      .map((code) => this.data.get(code)!));
   }
   async change<T>(
     code: string,

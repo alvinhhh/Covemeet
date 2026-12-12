@@ -455,6 +455,69 @@ async function menu(page, label) {
   if (await group.isVisible()) await page.keyboard.press("Escape");
 }
 
+async function checkDeferredMicrophone() {
+  const tools = host.getByRole("group", { name: "Meeting tools", exact: true });
+  const selector = tools.getByRole("combobox", { name: "Microphone", exact: true });
+  await host.getByRole("button", { name: "More", exact: true }).click();
+  assert.equal(await selector.isEnabled(), true);
+  await host.keyboard.press("Escape");
+  await host.evaluate(() => {
+    const media = navigator.mediaDevices;
+    const original = media.getUserMedia;
+    let release;
+    const permission = new Promise((resolve) => { release = resolve; });
+    const gate = { requested: false, timedOut: false, release };
+    const timer = setTimeout(() => {
+      gate.timedOut = true;
+      release();
+    }, 20000);
+    media.getUserMedia = async (constraints) => {
+      if (constraints.audio && !gate.requested) {
+        gate.requested = true;
+        await permission;
+      }
+      return original.call(media, constraints);
+    };
+    window.syntheticTransport.audioPermission = {
+      gate,
+      restore() {
+        clearTimeout(timer);
+        media.getUserMedia = original;
+        release();
+      },
+    };
+  });
+  try {
+    await host.getByRole("button", { name: /^(Unmute microphone|Unmute)$/ }).click();
+    await waitFor(() => host.evaluate(() => window.syntheticTransport.audioPermission.gate.requested),
+      "Unmute did not request synthetic microphone permission", 10000);
+    await host.getByRole("button", { name: "More", exact: true }).click();
+    await waitFor(() => selector.isDisabled(), "Microphone selector stayed enabled during deferred permission");
+    for (let i = 0; i < 2; i++) {
+      await host.waitForResponse((response) =>
+        new URL(response.url()).pathname === endpoint("/state") &&
+        response.request().method() === "GET" && response.status() === 200,
+      { timeout: 7000 });
+      assert.equal(await selector.isDisabled(), true);
+    }
+    const timedOut = await host.evaluate(() => {
+      const gate = window.syntheticTransport.audioPermission.gate;
+      gate.release();
+      return gate.timedOut;
+    });
+    assert.equal(timedOut, false, "Synthetic permission gate reached its safety deadline");
+    await waitFor(() => selector.isEnabled(), "Microphone selector did not re-enable after capture completed");
+    await host.getByRole("button", { name: /^(Mute microphone|Mute)$/ }).waitFor();
+    report.checks.push("mounted microphone selector stays disabled through two state polls during deferred synthetic permission and re-enables after unmute completes");
+  } finally {
+    await host.evaluate(() => {
+      window.syntheticTransport.audioPermission?.restore();
+      delete window.syntheticTransport.audioPermission;
+    });
+    if (await tools.isVisible()) await host.keyboard.press("Escape");
+  }
+}
+
 async function checkWhiteboard() {
   const pages = [host, guest];
   for (const page of pages) {
@@ -477,6 +540,90 @@ async function checkWhiteboard() {
   await waitFor(() => add.isEnabled(), "Guest whiteboard controls stayed disabled");
   for (const page of pages) await menu(page, "Close whiteboard");
   report.checks.push("a guest edit reaches the host and changes to whiteboard permissions reach the guest");
+}
+async function checkHandsReactionsAndStage() {
+  const pages = [host, guest];
+  const tile = (page, name) => page.locator(".video-tile").filter({
+    has: page.getByTitle(name, { exact: true }),
+  });
+  const raised = (page) => page.getByRole("img", {
+    name: `${guestName}: Hand raised`, exact: true,
+  });
+  const reaction = (page) => page.locator(".reaction-item").filter({ hasText: guestName });
+  const acrossPolls = async (check) => {
+    for (let i = 0; i < 2; i++) {
+      await Promise.all(pages.map((page) => page.waitForResponse(
+        (response) => new URL(response.url()).pathname === endpoint("/state") &&
+          response.request().method() === "GET" && response.status() === 200,
+        { timeout: 10000 },
+      )));
+      await check();
+    }
+  };
+  for (const page of pages) assert.equal(await page.locator(".meeting-panel").count(), 0);
+
+  await menu(guest, "Raise hand");
+  await guest.getByRole("button", { name: "More", exact: true }).click();
+  const lower = guest.getByRole("button", { name: "Lower hand", exact: true });
+  await lower.waitFor();
+  assert.equal(await lower.getAttribute("aria-pressed"), "true");
+  await guest.keyboard.press("Escape");
+  await Promise.all(pages.map((page) => raised(page).waitFor()));
+  await menu(host, "Participants");
+  const roster = host.getByRole("complementary", { name: /^Participants/ });
+  const firstName = roster.locator(".participant-entry .participant-name strong").first();
+  await waitFor(async () => (await firstName.textContent()) === guestName,
+    "The raised guest hand did not move to the top of the host roster");
+  await roster.getByRole("button", { name: `Controls for ${guestName}`, exact: true }).click();
+  await roster.getByRole("button", { name: `Lower ${guestName}'s hand`, exact: true }).click();
+  await Promise.all(pages.map((page) => raised(page).waitFor({ state: "detached" })));
+  await guest.getByRole("button", { name: "More", exact: true }).click();
+  await guest.getByRole("button", { name: "Raise hand", exact: true }).waitFor();
+  await guest.keyboard.press("Escape");
+  assert.equal(await roster.locator(".hand-raised").count(), 0);
+  report.checks.push("guest raised hand appears on both video tiles and first in the host roster; host lowering clears the guest control and both tiles");
+
+  const reactions = guest.getByRole("button", { name: "Reactions", exact: true });
+  await reactions.click();
+  await guest.getByRole("group", { name: "Reactions", exact: true })
+    .getByRole("button", { name: "Like", exact: true }).click();
+  assert.equal(await reactions.getAttribute("aria-expanded"), "false");
+  for (const page of pages) {
+    await reaction(page).waitFor();
+    assert.equal(await reaction(page).count(), 1);
+    assert.equal(await reaction(page).textContent(), `${guestName} Like`);
+    await page.getByRole("status").filter({ hasText: `${guestName}: Like` }).waitFor();
+  }
+  await Promise.all(pages.map((page) => reaction(page).waitFor({ state: "detached", timeout: 12000 })));
+  report.checks.push("guest Like is rendered once and announced in both browsers, then expires in both");
+
+  await guest.getByRole("button", { name: `Pin ${hostName} for me`, exact: true }).click();
+  const unpin = guest.getByRole("button", { name: `Unpin ${hostName} for me`, exact: true });
+  await unpin.waitFor();
+  assert.equal(await unpin.getAttribute("aria-pressed"), "true");
+  await roster.getByRole("button", { name: `Spotlight ${guestName} for this room`, exact: true }).click();
+  const removeSpotlight = roster.getByRole("button", { name: `Remove spotlight from ${guestName}`, exact: true });
+  await removeSpotlight.waitFor();
+  assert.equal(await removeSpotlight.getAttribute("aria-pressed"), "true");
+  await waitFor(async () => (await tile(host, guestName).getAttribute("class")).includes("spotlight-tile"),
+    "Host did not feature the room spotlight");
+  await acrossPolls(async () => {
+    assert.equal(await host.locator(".pinned-tile").count(), 0);
+    assert.equal(await guest.locator(".spotlight-tile").count(), 0);
+    assert.equal(await unpin.getAttribute("aria-pressed"), "true");
+    assert.ok((await tile(guest, hostName).getAttribute("class")).includes("pinned-tile"));
+    assert.ok((await tile(host, guestName).getAttribute("class")).includes("spotlight-tile"));
+    for (const page of pages) assert.equal(await reaction(page).count(), 0);
+  });
+  await unpin.click();
+  await waitFor(async () => (await tile(guest, guestName).getAttribute("class")).includes("spotlight-tile"),
+    "Unpinning did not restore the guest's room spotlight");
+  await removeSpotlight.click();
+  await Promise.all(pages.map((page) => page.locator(".spotlight-tile").waitFor({ state: "detached" })));
+  for (const page of pages) assert.equal(await page.locator(".pinned-tile").count(), 0);
+  await host.getByRole("button", { name: "Close panel", exact: true }).click();
+  for (const page of pages) assert.equal(await page.locator(".meeting-panel").count(), 0);
+  report.checks.push("private guest pin stays local and overrides room spotlight across two polls; unpin restores spotlight and host removal clears both views without replaying expired reactions");
 }
 async function checkPresentation() {
   const share = guest.getByRole("region", { name: "Shared screen" });
@@ -588,6 +735,16 @@ try {
     .waitFor();
   await host.getByRole("button", { name: "More", exact: true }).click();
   await host.getByRole("button", { name: "Participants", exact: true }).click();
+  const grantUrl = new URL(endpoint("/media"), base).href;
+  let guestGrants = 0;
+  await guest.route(grantUrl, (route) => {
+    if (++guestGrants > 1) return route.fallback();
+    return route.fulfill({
+      status: 503,
+      headers: { "Retry-After": "1" },
+      json: { error: "Media temporarily unavailable" },
+    });
+  });
   await host
     .locator(".participant-row")
     .filter({ hasText: guestName })
@@ -615,6 +772,9 @@ try {
   );
   report.stage = "connected relay transport and synthetic cameras";
   await Promise.all([connected(host, "host"), connected(guest, "guest")]);
+  await guest.unroute(grantUrl);
+  assert.equal(guestGrants, 2);
+  report.checks.push("guest recovers from a temporary media outage without rejoining or another admission");
   report.samples.afterConnected = {
     host: await sample(host),
     guest: await sample(guest),
@@ -651,10 +811,9 @@ try {
     "Shift+Enter inserts a line, Enter sends, the unread alert opens chat and the reply arrives",
   );
   await screenshot(guest, "connected-chat.png");
+  report.stage = "deferred synthetic microphone permission and input selector";
+  await checkDeferredMicrophone();
   report.stage = "silent synthetic audio and speaking indicator";
-  await host
-    .getByRole("button", { name: /^(Unmute microphone|Unmute)$/ })
-    .click();
   await guest
     .getByRole("img", { name: `${hostName}: Speaking`, exact: true })
     .first()
@@ -675,6 +834,8 @@ try {
   await host.getByRole("button", { name: /^(Mute microphone|Mute)$/ }).click();
   report.stage = "shared whiteboard and editing permissions";
   await checkWhiteboard();
+  report.stage = "raised hands, reactions, private pin and room spotlight";
+  await checkHandsReactionsAndStage();
   report.stage = "shared canvas and guest zoom";
   await checkPresentation();
   report.stage = "breakout assignment, return and media recovery";

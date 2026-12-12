@@ -1,9 +1,15 @@
 FROM node:24.24.0-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
+COPY apps/api/package.json ./apps/api/
+COPY apps/phone/package.json ./apps/phone/
+COPY apps/web/package.json ./apps/web/
+COPY packages/mail/package.json ./packages/mail/
+COPY packages/recording/package.json ./packages/recording/
+RUN npm ci
 COPY apps/ ./apps/
 COPY packages/ ./packages/
-RUN npm ci && npm run build && npm prune --omit=dev
+RUN npm run build && npm prune --omit=dev
 
 # Install just the server workspaces. Browser and native test dependencies
 # have no role in a deployed API container.
