@@ -558,6 +558,38 @@ for (const failure of [
     },
   );
 
+for (const [label, count, bytes] of [
+  ["byte", 5, 1024 * 1024],
+  ["message", 257, 1],
+] as const) {
+  test(
+    `a blocked session check closes only the slow connection at the ${label} limit`,
+    { timeout: 8000 },
+    async (t) => {
+      const f = await fixture(t);
+      const client = f.open();
+      await once(client, "message");
+      const held = holdRead(f);
+      t.after(held.release);
+      const delivered: Buffer[] = [];
+      client.on("message", (frame) => delivered.push(frame as Buffer));
+      const closed = once(client, "close");
+      const server = f.upstreams[0]!;
+      const payload = Buffer.alloc(bytes);
+      server.send(payload);
+      await held.entered;
+      for (let i = 1; i < count; i++) server.send(payload);
+      assert.equal((await closed)[0], 1006);
+      held.release();
+      await flush();
+      assert.deepEqual(delivered, []);
+      assert.deepEqual(f.removals, []);
+      const next = f.open();
+      assert.equal((await once(next, "message"))[0].toString(), "connected");
+    },
+  );
+}
+
 test(
   "a hung final read cannot outlive the total drain deadline or recreate work after release",
   { timeout: 6000 },

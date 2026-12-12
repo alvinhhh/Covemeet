@@ -7,7 +7,7 @@ import test from "node:test";
 
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
-const { chromium } = await import("playwright-core");
+const { blockCapture, engine, launchBrowser } = await import("./test-browser.mjs");
 const base = new URL(process.env.BASE_URL || "http://invalid");
 assert.ok(
   ["http:", "https:"].includes(base.protocol) &&
@@ -16,7 +16,6 @@ assert.ok(
     base.pathname === "/",
   "BASE_URL must be a bare loopback HTTP(S) origin",
 );
-assert.ok(process.env.BROWSER_EXECUTABLE, "Set BROWSER_EXECUTABLE to installed Chromium or Chrome");
 const creationKey = process.env.BROWSER_REJOIN_CREATION_KEY_FILE
   ? (await readFile(process.env.BROWSER_REJOIN_CREATION_KEY_FILE, "utf8")).trim()
   : process.env.BROWSER_REJOIN_CREATION_KEY;
@@ -197,25 +196,10 @@ test("a standalone schedule stays pending until its organizer starts the meeting
     assert.equal(captureCalls, 0, "The UI attempted device or screen capture");
   });
   try {
-    browser = await chromium.launch({
-      executablePath: process.env.BROWSER_EXECUTABLE, headless: true,
-      chromiumSandbox: true, args: ["--mute-audio"],
-      env: Object.fromEntries(["PATH", "HOME", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"]
-        .filter(key => process.env[key]).map(key => [key, process.env[key]])),
-    });
+    browser = await launchBrowser();
     async function context() {
       const context = await browser.newContext({ permissions: [], serviceWorkers: "block" });
-      await context.exposeBinding("captureAttempt", () => { captureCalls++; });
-      await context.addInitScript(() => {
-        for (const name of ["getUserMedia", "getDisplayMedia"])
-          if (navigator.mediaDevices) Object.defineProperty(navigator.mediaDevices, name, {
-            value: async () => {
-              await window.captureAttempt();
-              throw new DOMException("Capture disabled for this test", "NotAllowedError");
-            },
-          });
-        HTMLMediaElement.prototype.play = async function () { this.muted = true; };
-      });
+      await blockCapture(context, () => { captureCalls++; });
       await context.route("**/*", route => {
         const url = new URL(route.request().url());
         return url.origin === base.origin && !url.username && !url.password ? route.continue() : route.abort();
@@ -467,7 +451,7 @@ test("a standalone schedule stays pending until its organizer starts the meeting
       mask: [guest.locator('input[type="password"]')], timeout: 5000,
     });
     checks.push("explicit host Start leads to normal lobby admission with ordinary guest role and no capture");
-    t.diagnostic(JSON.stringify({ browser: browser.version(), checks, captureCalls }));
+    t.diagnostic(JSON.stringify({ engine, browser: browser.version(), checks, captureCalls }));
   } catch (error) {
     t.diagnostic(JSON.stringify({ stage, browser: browser?.version(), checks, captureCalls }));
     throw new Error(`Browser scheduling regression failed during ${stage}: ${redacted(error)}`);

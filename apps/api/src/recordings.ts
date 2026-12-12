@@ -1089,11 +1089,13 @@ export class RecordingService {
                     row.status = "failed";
                     row.autoLinkPending = false;
                     row.rawCleanupPending = true;
-                    row.error = info.error?.includes(
-                      "Start signal not received",
-                    )
-                      ? "No published media was available to record"
-                      : "Recording did not complete";
+                    if (info.error?.includes("Start signal not received")) {
+                      row.error = "No published media was available to record";
+                    } else if (info.error?.includes("websocket url timeout reached")) {
+                      row.error = "The recorder timed out during startup. Try starting it again.";
+                    } else {
+                      row.error = "Recording did not complete";
+                    }
                   }
                 });
               } else {

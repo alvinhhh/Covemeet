@@ -9,7 +9,6 @@ import {
 } from "./media-identity.js";
 import {
   endMeeting,
-  refreshHostPresence,
   meetingAllowed,
   participantMediaAllowed,
   meetingDeadline,
@@ -36,7 +35,12 @@ import {
   safeEqual,
   HttpError,
 } from "./security.js";
+import { GatewayPresence, gatewayDeadline } from "./gateway-presence.js";
 import { reactionDelivery, REACTION_TOPIC } from "./reactions.js";
+
+const maxSignalPayload = 1024 * 1024;
+const maxSignalBuffer = 4 * maxSignalPayload;
+const maxQueuedSignals = 256;
 
 export interface Media {
   available: boolean;
@@ -53,11 +57,13 @@ export class LiveMedia implements Media {
   verifier: TokenVerifier;
   sockets = new Map<string, Set<WebSocket>>();
   private closing = false;
+  private presence: GatewayPresence;
   private pendingUpgrades = new Set<Duplex>();
   constructor(
     public config: Config,
     public store: Store,
   ) {
+    this.presence = new GatewayPresence(store);
     this.available = !!config.livekitKey && !!config.livekitSecret;
     this.client = new RoomServiceClient(
       config.livekitUrl,
@@ -182,7 +188,9 @@ export class LiveMedia implements Media {
     try {
       data = JSON.parse(c.metadata ?? "{}");
     } catch {}
-    const m = data.code ? await this.store.get(data.code) : null;
+    const m = data.code
+      ? (await this.store.getState(data.code, ""))?.meeting
+      : null;
     const p = m?.participants.find((x) => mediaIdentity(x) === c.sub);
     if (
       !m ||
@@ -237,15 +245,14 @@ export class LiveMedia implements Media {
   attach(app: FastifyInstance) {
     const wss = new WebSocketServer({
       noServer: true,
-      maxPayload: 1024 * 1024,
+      maxPayload: maxSignalPayload,
     });
     app.server.on("upgrade", async (req, socket, head) => {
       if (this.closing) {
         socket.destroy();
         return;
       }
-      const url = new URL(req.url ?? "/", this.config.origin);
-      if (!/^\/rtc(?:\/v1)?$/.test(url.pathname)) {
+      if (!req.url || !/^\/rtc(?:\/v1)?(?:\?|$)/.test(req.url)) {
         socket.destroy();
         return;
       }
@@ -253,18 +260,35 @@ export class LiveMedia implements Media {
         socket.destroy();
         return;
       }
-      const token = url.searchParams.get("access_token") ?? "";
       this.pendingUpgrades.add(socket);
       const forgetUpgrade = () => this.pendingUpgrades.delete(socket);
       socket.once("close", forgetUpgrade);
       try {
-        let { m, p } = await this.authorize(token);
+        const url = new URL(req.url, this.config.origin);
+        const token = url.searchParams.get("access_token");
+        if (!token || url.searchParams.getAll("access_token").length !== 1) {
+          throw new HttpError(403, "Media token required");
+        }
+        const { m, p: participant } = await this.authorize(token);
+        const { code } = m;
+        let p = participant;
         if (this.closing || socket.destroyed) return;
         const cookie =
-          app.parseCookie(req.headers.cookie ?? "")[`mp_${m.code}`] ?? "";
+          app.parseCookie(req.headers.cookie ?? "")[`mp_${code}`] ?? "";
         if (!safeEqual(p.tokenHash, digest(cookie)))
           throw new HttpError(403, "Media session required");
         const metered = !!m.hosted?.billingOwnerId;
+        const deadline = (state: Meeting, member: Participant) =>
+          metered
+            ? Math.min(
+                member.expiresAt,
+                meetingDeadline(state),
+                member.phone?.leaseExpiresAt ?? Infinity,
+                member.meter?.fundedUntil ?? 0,
+                member.meter?.presenceUntil ?? 0,
+              )
+            : gatewayDeadline(state, member);
+        let initialDeadline: number;
         const connectionId = randomUUID();
         const meterInput = {
           participantId: p.id,
@@ -272,15 +296,15 @@ export class LiveMedia implements Media {
           connectionId,
         };
         if (metered) {
-          const claimed = await this.store.updateParticipantMeter(m.code, {
+          const claimed = await this.store.updateParticipantMeter(code, {
             ...meterInput,
             action: "claim",
           });
-          m = claimed.meeting;
           p = claimed.participant;
+          initialDeadline = deadline(claimed.meeting, p);
         } else {
           const expected = p;
-          const claimed = await this.store.change(m.code, (state) => {
+          const claimed = await this.store.change(code, (state) => {
             if (this.closing || socket.destroyed)
               throw new HttpError(503, "Media gateway is closing");
             const member = state.participants.find((x) => x.id === expected.id);
@@ -296,12 +320,12 @@ export class LiveMedia implements Media {
             member.gatewayConnectionId = connectionId;
             member.gatewayPresenceUntil = Date.now() + GATEWAY_PRESENCE_MS;
             return {
-              meeting: structuredClone(state),
+              deadline: gatewayDeadline(state, member),
               participant: structuredClone(member),
             };
           });
-          m = claimed.meeting;
           p = claimed.participant;
+          initialDeadline = claimed.deadline;
         }
         if (this.closing || socket.destroyed) return;
         wss.handleUpgrade(req, socket, head, (client) => {
@@ -311,24 +335,17 @@ export class LiveMedia implements Media {
           let drainTimer: ReturnType<typeof setTimeout> | undefined;
           let forwarding = Promise.resolve();
           const pending: { data: Buffer; binary: boolean }[] = [];
-          const deadline = (state: Meeting, member: Participant) =>
-            Math.min(
-              member.expiresAt,
-              meetingDeadline(state),
-              member.phone?.leaseExpiresAt ?? Infinity,
-              metered ? (member.meter?.fundedUntil ?? 0) : Infinity,
-              metered
-                ? (member.meter?.presenceUntil ?? 0)
-                : (member.gatewayPresenceUntil ?? 0),
-            );
-          let authorityDeadline = deadline(m, p);
+          let pendingBytes = 0;
+          let queuedBytes = 0;
+          let queuedSignals = 0;
+          let authorityDeadline = initialDeadline;
           let expiryTimer: ReturnType<typeof setTimeout> | undefined;
           const target = new URL(this.config.livekitUrl);
           target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
           target.pathname = url.pathname;
           target.search = url.search;
           const upstream = new WebSocket(target, {
-            maxPayload: 1024 * 1024,
+            maxPayload: maxSignalPayload,
             handshakeTimeout: 4000,
           });
           const identity = mediaIdentity(p);
@@ -374,7 +391,7 @@ export class LiveMedia implements Media {
           const retireUnmetered = async () => {
             // Persist a new physical identity before sending the destructive RPC.
             // Ownership loss or a DB failure must never remove a same-identity successor.
-            const retired = await this.store.change(m.code, (state) => {
+            const retired = await this.store.change(code, (state) => {
               const current = state.participants.find((x) => x.id === p.id);
               if (!current || !ownsGatewayConnection(current, p, connectionId))
                 return null;
@@ -387,7 +404,7 @@ export class LiveMedia implements Media {
             });
             if (!retired) return;
             await this.remove(retired.meeting, retired.participant);
-            await this.store.change(m.code, (state) => {
+            await this.store.change(code, (state) => {
               const current = state.participants.find((x) => x.id === p.id);
               if (current) completeMediaFence(current, retired.participant);
             });
@@ -403,7 +420,7 @@ export class LiveMedia implements Media {
                 )
                   return stop();
                 if (authorized) {
-                  await this.store.updateParticipantMeter(m.code, {
+                  await this.store.updateParticipantMeter(code, {
                     ...meterInput,
                     action: "heartbeat",
                   });
@@ -416,7 +433,7 @@ export class LiveMedia implements Media {
                 }
                 if (client.readyState === WebSocket.OPEN) client.ping();
                 if (upstream.readyState === WebSocket.OPEN) upstream.ping();
-                const current = await this.store.get(m.code);
+                const current = await this.store.get(code);
                 if (closed || draining || client.readyState !== WebSocket.OPEN)
                   return;
                 const member = current?.participants.find((x) => x.id === p.id);
@@ -443,7 +460,7 @@ export class LiveMedia implements Media {
                 expiryTimer.unref();
                 return;
               }
-              const state = await this.store.get(m.code);
+              const state = (await this.store.getState(code, p.tokenHash))?.meeting;
               if (closed || draining || client.readyState !== WebSocket.OPEN)
                 return;
               const member = state?.participants.find((x) => x.id === p.id);
@@ -453,17 +470,13 @@ export class LiveMedia implements Media {
                 !ownsGatewayConnection(member, p, connectionId)
               )
                 return stop();
-              const deadline = Math.min(
-                member.expiresAt,
-                meetingDeadline(state),
-                member.phone?.leaseExpiresAt ?? Infinity,
-                member.gatewayPresenceUntil ?? 0,
-              );
+              const alive = () =>
+                Date.now() - Math.min(clientPongAt, upstreamPongAt) <
+                GATEWAY_PRESENCE_MS;
               if (
                 !participantMediaAllowed(state, member) ||
-                deadline <= Date.now() ||
-                Date.now() - Math.min(clientPongAt, upstreamPongAt) >=
-                  GATEWAY_PRESENCE_MS
+                gatewayPresenceExpired(member) ||
+                !alive()
               ) {
                 stop();
                 await retireUnmetered();
@@ -471,32 +484,38 @@ export class LiveMedia implements Media {
               }
               rememberDeadline(state, member);
               if (authorized) {
-                await this.store.change(m.code, (current) => {
-                  if (
-                    closed ||
-                    draining ||
-                    client.readyState !== WebSocket.OPEN
-                  )
-                    return;
-                  const live = current.participants.find((x) => x.id === p.id);
-                  if (
-                    !live ||
-                    !ownsGatewayConnection(live, p, connectionId) ||
-                    gatewayPresenceExpired(live) ||
-                    !participantMediaAllowed(current, live)
-                  )
-                    throw new HttpError(403, "Media session changed");
-                  live.gatewayPresenceUntil = Date.now() + GATEWAY_PRESENCE_MS;
-                  refreshHostPresence(current, live);
-                });
-                if (closed || draining || client.readyState !== WebSocket.OPEN)
+                const renewed = await this.presence.renew(
+                  code,
+                  p,
+                  connectionId,
+                  authorityDeadline,
+                  () =>
+                    !this.closing &&
+                    !closed &&
+                    !draining &&
+                    client.readyState === WebSocket.OPEN &&
+                    upstream.readyState === WebSocket.OPEN &&
+                    alive(),
+                );
+                if (
+                  this.closing ||
+                  closed ||
+                  draining ||
+                  client.readyState !== WebSocket.OPEN
+                )
                   return;
+                if (!renewed || renewed <= Date.now()) {
+                  stop();
+                  await retireUnmetered();
+                  return;
+                }
+                authorityDeadline = renewed;
               }
               if (client.readyState === WebSocket.OPEN) client.ping();
               if (upstream.readyState === WebSocket.OPEN) upstream.ping();
               expiryTimer = setTimeout(
                 () => void checkExpiry(),
-                Math.max(1, Math.min(5000, deadline - Date.now())),
+                Math.max(1, Math.min(5000, authorityDeadline - Date.now())),
               );
               expiryTimer.unref();
             } catch {
@@ -537,11 +556,16 @@ export class LiveMedia implements Media {
           client.on("message", (data, binary) => {
             if (closed || draining || upstream.readyState >= WebSocket.CLOSING)
               return;
+            if (!Buffer.isBuffer(data)) return stop();
             if (!authorized || upstream.readyState !== WebSocket.OPEN) {
-              if (pending.length > 32) return stop();
-              pending.push({ data: Buffer.from(data as Buffer), binary });
+              pendingBytes += data.length;
+              if (pending.length >= 32 || pendingBytes > maxSignalBuffer)
+                return stop();
+              pending.push({ data, binary });
               return;
             }
+            if (upstream.bufferedAmount + data.length > maxSignalBuffer)
+              return stop();
             upstream.send(data, { binary });
           });
           upstream.on("open", () => {
@@ -556,7 +580,7 @@ export class LiveMedia implements Media {
                 )
                   throw new HttpError(403, "Media session changed");
                 if (metered)
-                  await this.store.updateParticipantMeter(m.code, {
+                  await this.store.updateParticipantMeter(code, {
                     ...meterInput,
                     action: "connected",
                   });
@@ -578,6 +602,16 @@ export class LiveMedia implements Media {
           upstream.on("message", (data, binary) => {
             if (closed || draining || client.readyState !== WebSocket.OPEN)
               return;
+            // A slow membership read must not leave an unbounded chain of frames
+            // waiting in memory. Count tiny messages as well as payload bytes.
+            if (!Buffer.isBuffer(data)) return stop();
+            if (
+              queuedSignals >= maxQueuedSignals ||
+              queuedBytes + client.bufferedAmount + data.length > maxSignalBuffer
+            )
+              return stop();
+            queuedSignals++;
+            queuedBytes += data.length;
             forwarding = forwarding.then(async () => {
               try {
                 await opening;
@@ -588,7 +622,9 @@ export class LiveMedia implements Media {
                   client.readyState !== WebSocket.OPEN
                 )
                   return;
-                const fresh = await this.store.get(m.code);
+                const fresh = metered
+                  ? await this.store.get(code)
+                  : (await this.store.getState(code, p.tokenHash))?.meeting;
                 if (draining && Date.now() >= drainUntil) return stop();
                 if (closed || client.readyState !== WebSocket.OPEN) return;
                 const current = fresh?.participants.find((x) => x.id === p.id);
@@ -618,6 +654,9 @@ export class LiveMedia implements Media {
                 });
               } catch {
                 stop();
+              } finally {
+                queuedSignals--;
+                queuedBytes -= data.length;
               }
             });
           });
@@ -659,6 +698,7 @@ export class LiveMedia implements Media {
   }
   close() {
     this.closing = true;
+    this.presence.close();
     for (const socket of this.pendingUpgrades) socket.destroy();
     this.pendingUpgrades.clear();
     for (const set of this.sockets.values())

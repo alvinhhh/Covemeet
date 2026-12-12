@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type pg from "pg";
+import { GatewayPresence } from "../src/gateway-presence.js";
 import { PgStore, type Meeting } from "../src/store.js";
 
 // An explicitly selected disposable, socket-only cluster is required. This test
@@ -305,4 +306,47 @@ test("PostgreSQL repeated transaction checkout removes its connection error list
     assert.equal(client.listenerCount("error"), idleListeners);
   }
   assert.equal(idleListeners, 1, "Only the pool's idle-connection handler should remain");
+});
+
+test("a locked gateway batch honors a concurrent disconnect without losing other leases", { skip: !enabled, timeout: 10000 }, async (t) => {
+  const { store, open, code } = await fixture(t);
+  const peer = await open();
+  const until = Date.now() + 6000;
+  await store.change(code, (m) => {
+    m.participants = Array.from({ length: 100 }, (_, index) => ({
+      ...m.participants[0],
+      id: String(index),
+      gatewayConnectionId: "socket-" + index,
+      gatewayPresenceUntil: until,
+    }));
+  });
+  const original = (await store.getState(code, "fixture-session"))!.meeting;
+  const gateway = new GatewayPresence(peer);
+  t.after(() => gateway.close());
+  const locked = deferred();
+  const release = deferred();
+  const update = store.change(code, async (m) => {
+    locked.resolve();
+    await release.promise;
+    m.participants[0].gatewayConnectionId = "replacement";
+    m.participants[1].status = "kicked";
+    m.participants[2].expiresAt = Date.now();
+  });
+  await locked.promise;
+  const pending = Promise.all(original.participants.map((p, index) =>
+    gateway.renew(code, p, p.gatewayConnectionId!, index === 99 ? Date.now() : until, () => true)
+  ));
+  release.resolve();
+  await update;
+  const deadlines = await pending;
+  const saved = (await store.getState(code, "fixture-session"))!.meeting;
+  assert.equal(saved.revision, original.revision + 2);
+  assert.equal(saved.participants[0].gatewayConnectionId, "replacement");
+  assert.deepEqual(deadlines.slice(0, 3), [null, null, null]);
+  for (const p of saved.participants.slice(0, 3))
+    assert.equal(p.gatewayPresenceUntil, until);
+  for (const p of saved.participants.slice(3)) {
+    assert.ok(p.gatewayPresenceUntil! > until);
+    assert.equal(p.gatewayPresenceUntil, deadlines[Number(p.id)]);
+  }
 });

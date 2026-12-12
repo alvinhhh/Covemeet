@@ -10,6 +10,7 @@ for (const args of [
     "apps/api/test/hosted-postgres.integration.test.ts",
     "apps/api/test/schedules-postgres.integration.test.ts",
     "apps/api/test/store-reliability-postgres.integration.test.ts",
+    "apps/api/test/whiteboard-postgres.integration.test.ts",
   ],
   ["scripts/validation/phone-media.mjs"],
 ]) {

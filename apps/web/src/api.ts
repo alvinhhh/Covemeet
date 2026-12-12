@@ -198,28 +198,47 @@ export async function api<T>(
   method?: string,
   signal?: AbortSignal,
 ): Promise<T> {
-  const response = await fetch(`/api${path}`, {
-    method: method ?? (body === undefined ? "GET" : "POST"),
-    credentials: "same-origin",
-    cache: "no-store",
-    signal,
-    headers:
-      body === undefined
-        ? {}
-        : {
-            "Content-Type": "application/json",
-            "X-Requested-With": "MeetingPlatform",
-          },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = await response.json().catch(() => null);
-  if (!response.ok)
-    throw new ApiError(
-      data?.error ?? `Request failed (${response.status}).`,
-      response.status,
-      retryAfterMs(response.headers.get("Retry-After")),
-    );
-  return data as T;
+  // A pending fetch blocks the next poll and can leave meeting controls busy.
+  // Bound the body read too. A timed-out write may already have committed.
+  const verb = method ?? (body === undefined ? "GET" : "POST");
+  const deadline = AbortSignal.timeout(verb === "GET" ? 10000 : 30000);
+  const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  try {
+    const response = await fetch(`/api${path}`, {
+      method: verb,
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      signal: requestSignal,
+      headers:
+        body === undefined
+          ? {}
+          : {
+              "Content-Type": "application/json",
+              "X-Requested-With": "MeetingPlatform",
+            },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      requestSignal.throwIfAborted();
+      throw new ApiError(
+        data?.error ?? `Request failed (${response.status}).`,
+        response.status,
+        retryAfterMs(response.headers.get("Retry-After")),
+      );
+    }
+    return await response.json().catch(() => {
+      throw new Error("The server response was incomplete.");
+    });
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (deadline.aborted)
+      throw new Error(verb === "GET"
+        ? "The request timed out."
+        : "The request timed out. Check whether the change took effect before retrying.");
+    throw error;
+  }
 }
 
 export function messageOf(error: unknown): string {

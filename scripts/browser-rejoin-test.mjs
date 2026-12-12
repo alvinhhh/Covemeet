@@ -31,7 +31,7 @@ for (const name of Object.keys(dockerEnv))
   if (name.startsWith("BROWSER_REJOIN_")) delete dockerEnv[name];
 const image = process.env.BROWSER_REJOIN_IMAGE;
 const livekit = process.env.BROWSER_REJOIN_LIVEKIT_IMAGE;
-const browser = process.env.BROWSER_EXECUTABLE;
+const { engine, executable: browser } = await import("./validation/test-browser.mjs");
 assert.match(image || "", /^sha256:[a-f0-9]{64}$/);
 assert.match(livekit || "", /^sha256:[a-f0-9]{64}$/);
 assert.ok(
@@ -140,6 +140,7 @@ await writeFile(
 await chmod(path.join(directory, "livekit.yaml"), 0o444);
 const owner = {
   project,
+  engine,
   tests,
   image,
   livekit,

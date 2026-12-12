@@ -7,7 +7,7 @@ import test from "node:test";
 // Protocol debug logs can contain private invitations and session cookies.
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
-const { chromium } = await import("playwright-core");
+const { blockCapture, engine, launchBrowser } = await import("./test-browser.mjs");
 
 const base = new URL(process.env.BASE_URL || "http://invalid");
 assert.ok(
@@ -19,10 +19,6 @@ assert.ok(
     !base.hash &&
     base.pathname === "/",
   "BASE_URL must be a bare loopback HTTP(S) origin",
-);
-assert.ok(
-  process.env.BROWSER_EXECUTABLE,
-  "Set BROWSER_EXECUTABLE to installed Chromium or Chrome",
 );
 const creationKey = process.env.BROWSER_REJOIN_CREATION_KEY_FILE
   ? (
@@ -153,17 +149,7 @@ test(
       );
     });
     try {
-      browser = await chromium.launch({
-        executablePath: process.env.BROWSER_EXECUTABLE,
-        headless: true,
-        chromiumSandbox: true,
-        args: ["--mute-audio"],
-        env: Object.fromEntries(
-          ["PATH", "HOME", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"]
-            .filter((key) => process.env[key])
-            .map((key) => [key, process.env[key]]),
-        ),
-      });
+      browser = await launchBrowser();
       t.signal.addEventListener(
         "abort",
         () => {
@@ -176,25 +162,7 @@ test(
           permissions: [],
           serviceWorkers: "block",
         });
-        await context.exposeBinding("captureAttempt", () => {
-          captureCalls += 1;
-        });
-        await context.addInitScript(() => {
-          for (const name of ["getUserMedia", "getDisplayMedia"])
-            if (navigator.mediaDevices)
-              Object.defineProperty(navigator.mediaDevices, name, {
-                value: async () => {
-                  await window.captureAttempt();
-                  throw new DOMException(
-                    "Capture disabled for this test",
-                    "NotAllowedError",
-                  );
-                },
-              });
-          HTMLMediaElement.prototype.play = async function () {
-            this.muted = true;
-          };
-        });
+        await blockCapture(context, () => { captureCalls++; });
         await context.route("**/*", (route) =>
           new URL(route.request().url()).origin === base.origin
             ? route.continue()
@@ -479,7 +447,7 @@ test(
       );
       checks.push("banned and ended sessions expose no admission action");
       t.diagnostic(
-        JSON.stringify({ browser: browser.version(), checks, captureCalls }),
+        JSON.stringify({ engine, browser: browser.version(), checks, captureCalls }),
       );
     } catch (error) {
       t.diagnostic(

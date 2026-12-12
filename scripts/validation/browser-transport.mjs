@@ -120,7 +120,7 @@ async function context() {
         state = {
           syntheticVideoRequests: 0,
           syntheticAudioRequests: 0,
-          screenRequests: 0,
+          syntheticScreenRequests: 0,
           physicalDeviceCalls: 0,
           relayConfigurations: 0,
           issuedRelayUrls: 0,
@@ -178,30 +178,31 @@ async function context() {
           },
         ],
       });
+      function canvasTrack(width, height) {
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const draw = canvas.getContext("2d");
+        let frame = 0;
+        const render = () => {
+          draw.fillStyle = `rgb(${++frame % 255},80,140)`;
+          draw.fillRect(0, 0, width, height);
+          draw.fillStyle = "white";
+          draw.fillRect((frame * 7) % (width - 40), 50, 40, 60);
+        };
+        render();
+        const timer = setInterval(render, 100);
+        const track = canvas.captureStream(10).getVideoTracks()[0];
+        sources.push(() => { clearInterval(timer); track.stop(); });
+        return track;
+      }
       Object.defineProperty(media, "getUserMedia", {
+        writable: true,
         value: async (constraints) => {
           const tracks = [];
           if (constraints.video) {
             state.syntheticVideoRequests++;
-            const canvas = document.createElement("canvas");
-            canvas.width = 320;
-            canvas.height = 180;
-            const draw = canvas.getContext("2d");
-            let frame = 0;
-            const render = () => {
-              draw.fillStyle = `rgb(${++frame % 255},80,140)`;
-              draw.fillRect(0, 0, 320, 180);
-              draw.fillStyle = "white";
-              draw.fillRect((frame * 7) % 280, 50, 40, 60);
-            };
-            render();
-            const timer = setInterval(render, 100),
-              stream = canvas.captureStream(10);
-            tracks.push(...stream.getVideoTracks());
-            sources.push(() => {
-              clearInterval(timer);
-              stream.getTracks().forEach((t) => t.stop());
-            });
+            tracks.push(canvasTrack(320, 180));
           }
           if (constraints.audio) {
             state.syntheticAudioRequests++;
@@ -232,11 +233,8 @@ async function context() {
       });
       Object.defineProperty(media, "getDisplayMedia", {
         value: async () => {
-          state.screenRequests++;
-          throw new DOMException(
-            "Screen capture is disabled",
-            "NotAllowedError",
-          );
+          state.syntheticScreenRequests++;
+          return new MediaStream([canvasTrack(640, 360)]);
         },
       });
       const muted = Object.getOwnPropertyDescriptor(
@@ -450,11 +448,77 @@ async function camera(page) {
   });
   if (await on.count()) await on.click();
 }
-async function chat(page, text) {
+async function menu(page, label) {
   await page.getByRole("button", { name: "More", exact: true }).click();
-  await page.getByRole("button", { name: /^Chat(?:,.*)?$/ }).click();
-  await page.getByLabel("Message this room", { exact: true }).fill(text);
-  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByRole("button", { name: label, exact: true }).click();
+  const group = page.getByRole("group", { name: "Meeting tools" });
+  if (await group.isVisible()) await page.keyboard.press("Escape");
+}
+
+async function checkWhiteboard() {
+  const pages = [host, guest];
+  for (const page of pages) {
+    await page.getByRole("button", { name: "Close panel", exact: true }).click();
+    await menu(page, "Open whiteboard");
+    await page.getByRole("region", { name: "Whiteboard" }).waitFor();
+  }
+  const label = "Board " + suffix;
+  const add = guest.getByRole("button", { name: "Add text", exact: true });
+  await add.click();
+  const entry = guest.getByLabel("Whiteboard text", { exact: true });
+  await entry.fill(label);
+  await entry.press("Enter");
+  const item = host.locator(".whiteboard svg text").filter({ hasText: label });
+  await item.waitFor();
+  assert.equal(await item.count(), 1);
+  await host.getByRole("button", { name: "Host only", exact: true }).click();
+  await waitFor(() => add.isDisabled(), "Guest whiteboard controls stayed enabled");
+  await host.getByRole("button", { name: "Allow editing", exact: true }).click();
+  await waitFor(() => add.isEnabled(), "Guest whiteboard controls stayed disabled");
+  for (const page of pages) await menu(page, "Close whiteboard");
+  report.checks.push("a guest edit reaches the host and changes to whiteboard permissions reach the guest");
+}
+async function checkPresentation() {
+  const share = guest.getByRole("region", { name: "Shared screen" });
+  const zoom = guest.getByRole("group", { name: "Shared screen zoom" });
+  await host.getByRole("button", { name: "Share screen", exact: true }).click();
+  await share.waitFor();
+  const video = share.locator("video");
+  await waitFor(() => video.evaluate((element) =>
+    element.readyState >= 2 && element.videoWidth > 0 && element.currentTime > 0,
+  ), "Guest did not render the shared screen");
+  const start = await video.evaluate((element) => element.currentTime);
+  await zoom.getByRole("button", { name: "Zoom in" }).click();
+  await zoom.getByText("125%", { exact: true }).waitFor();
+  await zoom.getByRole("button", { name: "Fit" }).click();
+  await zoom.getByText("100%", { exact: true }).waitFor();
+  await waitFor(() => video.evaluate((element, t) => element.currentTime > t + 1, start), "Screen share stalled");
+  await host.getByRole("button", { name: "Stop sharing", exact: true }).click();
+  await share.waitFor({ state: "detached" });
+  report.checks.push("guest receives a moving shared canvas, zooms and fits it, and sees sharing stop");
+}
+async function checkBreakout() {
+  const room = "Review " + suffix;
+  await menu(host, "Breakout rooms");
+  await host.getByLabel("New room name", { exact: true }).fill(room);
+  await host.getByRole("button", { name: "Create", exact: true }).click();
+  const assign = host.getByRole("combobox", { name: "Room for " + guestName });
+  await assign.selectOption({ label: room });
+  const caption = guest.locator(".meeting-caption");
+  await caption.filter({ hasText: room }).waitFor();
+  await connected(guest, "guest in breakout");
+  await guest.getByRole("button", { name: "Return to main" }).click();
+  await caption.filter({ hasText: "Main room" }).waitFor();
+  await connected(guest, "guest returned to main room");
+  await waitFor(async () => (await assign.inputValue()) === "", "Host roster did not show the return");
+  const close = host.getByRole("button", { name: "Close all breakout rooms" });
+  host.once("dialog", (dialog) => void dialog.accept());
+  await close.click();
+  await close.waitFor({ state: "detached" });
+  await host.getByRole("button", { name: "Close panel", exact: true }).click();
+  await camera(guest);
+  await mediaProof("afterBreakout");
+  report.checks.push("host assigns the guest to a breakout, the guest returns and both cameras resume");
 }
 try {
   browser = await chromium.launch({
@@ -558,8 +622,17 @@ try {
   await Promise.all([camera(host), camera(guest)]);
   await mediaProof("initial");
   report.stage = "public UI chat";
-  await chat(host, `Host transport message ${suffix}`);
-  await chat(guest, `Guest transport message ${suffix}`);
+  await menu(host, "Chat");
+  const draft = host.getByLabel("Message this room", { exact: true });
+  const first = `Host transport message ${suffix}`;
+  await draft.fill(first);
+  await draft.press("Shift+Enter");
+  assert.equal(await draft.inputValue(), first + "\n");
+  await draft.press("Enter");
+  const alert = guest.getByRole("button", { name: /1 new message Open chat/ });
+  await alert.click();
+  await guest.getByLabel("Message this room", { exact: true }).fill(`Guest transport message ${suffix}`);
+  await guest.getByRole("button", { name: "Send", exact: true }).click();
   await Promise.all(
     [host, guest].map((page) =>
       page
@@ -575,7 +648,7 @@ try {
     ),
   );
   report.checks.push(
-    "both public UI chat messages arrive in both clean browser contexts",
+    "Shift+Enter inserts a line, Enter sends, the unread alert opens chat and the reply arrives",
   );
   await screenshot(guest, "connected-chat.png");
   report.stage = "silent synthetic audio and speaking indicator";
@@ -600,6 +673,12 @@ try {
     "synthetic audio reaches the guest and its Speaking indicator without speaker output",
   );
   await host.getByRole("button", { name: /^(Mute microphone|Mute)$/ }).click();
+  report.stage = "shared whiteboard and editing permissions";
+  await checkWhiteboard();
+  report.stage = "shared canvas and guest zoom";
+  await checkPresentation();
+  report.stage = "breakout assignment, return and media recovery";
+  await checkBreakout();
   report.stage = "guest document disconnect and reconnect";
   await guest.reload();
   await connected(guest, "reloaded guest");
@@ -631,8 +710,8 @@ try {
   };
   assert.equal(report.safety.host.physicalDeviceCalls, 0);
   assert.equal(report.safety.guest.physicalDeviceCalls, 0);
-  assert.equal(report.safety.host.screenRequests, 0);
-  assert.equal(report.safety.guest.screenRequests, 0);
+  assert.equal(report.safety.host.syntheticScreenRequests, 1);
+  assert.equal(report.safety.guest.syntheticScreenRequests, 0);
   assert.ok(
     report.safety.host.issuedRelayUrls > 0 &&
       report.safety.guest.issuedRelayUrls > 0,

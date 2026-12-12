@@ -206,6 +206,29 @@ async function hostedFixture(
   return { ...f, now, owner, current, usage, another };
 }
 
+test("a failed browser startup discards the partial file and allows a fresh recording", async (t) => {
+  const f = await fixture(t);
+  await f.service.start(f.meeting);
+  const { id } = await f.row();
+  const raw = path.join(f.directory, "raw", `${id}.mp4`);
+  await writeFile(raw, "partial", { mode: 0o600 });
+  const job = f.jobs[0]!;
+  job.status = EgressStatus.EGRESS_FAILED;
+  job.error = "page load error: websocket url timeout reached (private recorder detail)";
+  await f.reconcile();
+  const failed = await f.row();
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.autoLinkPending, false);
+  assert.equal(failed.rawCleanupPending, undefined);
+  assert.equal(failed.error, "The recorder timed out during startup. Try starting it again.");
+  await assert.rejects(access(raw), { code: "ENOENT" });
+  assert.deepEqual(await readdir(path.join(f.directory, "encrypted")), []);
+  await f.service.start((await f.store.get(f.meeting.code))!);
+  assert.equal(f.jobs.length, 2);
+  const recordings = (await f.store.get(f.meeting.code))!.recordings;
+  assert.ok(recordings.some((row) => row.id !== id && row.status !== "failed"));
+});
+
 test("capture requests 720p24 while preserving each edition's bitrate", async (t) => {
   const selfHosted = await fixture(t);
   await selfHosted.service.start(selfHosted.meeting);

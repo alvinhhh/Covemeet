@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createServer } from "vite";
-import { chromium } from "playwright-core";
+import { blockCapture, engine, launchBrowser } from "./test-browser.mjs";
 
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
@@ -31,7 +31,6 @@ for (const [name, value, expected] of preflightCases) {
 }
 
 test("scheduling controls have exact labels and keyboard focus", { skip: process.env.SCHEDULING_CONTROLS_PREFLIGHT === "1", timeout: Math.min(90000, Number(process.env.SCHEDULING_CONTROLS_TIMEOUT_MS) || 90000) }, async (t) => {
-  assert.ok(process.env.BROWSER_EXECUTABLE, "An existing browser executable is required");
   const report = { startedAt: new Date().toISOString(), pid: process.pid, scope: "Rendered current UI with synthetic intercepted API only; no service/auth/media proof", checks: [], inventories: [], blockedRequests: [], errors: [] };
   let server, browser, context, page, stage = "startup", base;
   const records = new Map();
@@ -60,7 +59,7 @@ test("scheduling controls have exact labels and keyboard focus", { skip: process
   report.cleanupErrors = [];
   const closures = new Map();
   async function closeOwned() {
-    // Closing Chromium concurrently can tear down the context's protocol
+    // Closing the browser concurrently can tear down the context's protocol
     // connection before it acknowledges its own close.
     for (const [name, resource] of [["context", context], ["browser", browser], ["server", server]]) {
       if (!resource) continue;
@@ -101,16 +100,13 @@ test("scheduling controls have exact labels and keyboard focus", { skip: process
     report.base = base;
     report.sourceHashes = Object.fromEntries(await Promise.all(["apps/web/src/main.tsx", "apps/web/src/scheduling.tsx", "apps/web/src/scheduling.css", "apps/web/src/schedule-time.ts"].map(async file => [file, createHash("sha256").update(await readFile(path.join(root, file))).digest("hex")])));
     report.driverVersion = JSON.parse(await readFile(new URL("./node_modules/playwright-core/package.json", import.meta.url))).version;
-    browser = await chromium.launch({ executablePath: process.env.BROWSER_EXECUTABLE, headless: true, chromiumSandbox: true, args: ["--mute-audio", "--disable-background-networking", "--disable-component-update"], env: Object.fromEntries(["PATH", "HOME", "LANG", "TMPDIR"].filter(key => process.env[key]).map(key => [key, process.env[key]])) });
+    browser = await launchBrowser();
     await checkAbort();
+    report.engine = engine;
     report.browserVersion = browser.version();
     context = await browser.newContext({ permissions: [], serviceWorkers: "block" });
     await checkAbort();
-    await context.addInitScript(() => {
-      for (const name of ["getUserMedia", "getDisplayMedia"]) if (navigator.mediaDevices)
-        Object.defineProperty(navigator.mediaDevices, name, { value: async () => { throw Error("Capture is outside this test"); } });
-      HTMLMediaElement.prototype.play = async function () { this.muted = true; };
-    });
+    await blockCapture(context, () => report.errors.push("Unexpected device request"));
     await context.route("**/*", async route => {
       const request = route.request(), url = new URL(request.url());
       if (url.origin !== base) { report.blockedRequests.push({ method: request.method(), path: url.pathname }); return route.abort(); }
@@ -172,6 +168,64 @@ test("scheduling controls have exact labels and keyboard focus", { skip: process
     stage = "host reentry focus";
     const first = [...records.values()][0]; first.status = "started"; first.revision++; first.liveGuestUrl = `${base}/join/SYNTHETICLIVE123`;
     await page.reload(); await button("Open as host").click(); await focused(button("Continue as host")); await button("Keep current state").click(); await focused(button("Open as host")); await inventory(stage);
+    stage = "transient organizer exchange failure";
+    const sessionURL = base + "/api/schedules/" + first.id + "/organizer-session";
+    const temporaryOutage = async (route) =>
+      route.fulfill({ status: 503, json: { error: "Temporary outage" } });
+    await page.route(sessionURL, temporaryOutage);
+    await page.goto(base);
+    await page.goto(base + "/organize/" + first.id + "#" + capability);
+    await page.getByText("Temporary outage", { exact: true }).waitFor();
+    assert.equal(new URL(page.url()).hash, "");
+    assert.equal(await button("Recover organizer access").count(), 0);
+    await page.unroute(sessionURL, temporaryOutage);
+    await button("Try again").click();
+    await button("Open as host").waitFor();
+    assert.equal(new URL(page.url()).hash, "");
+    report.checks.push("A temporary exchange failure can be retried without replacing the organizer link");
+    stage = "expired organizer session";
+    const organizerPath = "/api/schedules/" + first.id + "/organizer";
+    await page.clock.install();
+    let denied = 0;
+    await page.route(base + organizerPath, (route) => {
+      denied++;
+      return route.fulfill({ status: 401, json: { error: "Session expired" } });
+    });
+    await page.reload();
+    await page.getByRole("heading", { name: "Recover organizer access" }).waitFor();
+    const requestsAtExpiry = denied;
+    assert.ok(requestsAtExpiry > 0);
+    await page.clock.fastForward(15000);
+    assert.equal(await button("Open as host").count(), 0);
+    assert.equal(denied, requestsAtExpiry, "An expired session must stop polling");
+    report.checks.push("Expired organizer session stops polling and offers recovery");
+    stage = "recover through temporary session outage";
+    await page.unroute(base + organizerPath);
+    const replacement = capability + "_replacement";
+    let rotations = 0;
+    await page.route(base + "/api/admin/session", route => route.fulfill({ json: { ok: true } }));
+    await page.route(base + "/api/admin/schedules/" + first.id + "/recover", route => {
+      rotations++;
+      return route.fulfill({ json: {
+        schedule: managed(first), organizerUrl: base + "/organize/" + first.id + "#" + replacement,
+      } });
+    });
+    await page.route(sessionURL, temporaryOutage);
+    await label("Creation key").fill("synthetic-test-key");
+    await button("Recover organizer access").click();
+    await page.getByText("Temporary outage", { exact: true }).waitFor();
+    assert.ok((await label("Organizer link").inputValue()).endsWith("#" + replacement));
+    await page.unroute(sessionURL, temporaryOutage);
+    let exchangedReplacement = false;
+    await page.route(sessionURL, route => {
+      exchangedReplacement = route.request().postDataJSON().capability === replacement;
+      return route.fulfill({ json: { ok: exchangedReplacement } });
+    });
+    await button("Try again").click();
+    await button("Open as host").waitFor();
+    assert.equal(rotations, 1);
+    assert.equal(exchangedReplacement, true);
+    report.checks.push("Recovery retries the new link without rotating it again");
     stage = "public alias states";
     const pending = record({ title: "Pending synthetic schedule", startsAt: new Date(Date.now() + 3600000), endsAt: new Date(Date.now() + 7200000) });
     await page.goto(pending.guestUrl); await page.getByRole("heading", { name: "Meeting has not started", exact: true }).waitFor();

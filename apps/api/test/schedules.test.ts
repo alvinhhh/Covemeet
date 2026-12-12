@@ -187,6 +187,72 @@ test("creating a schedule has no live room, keeps secrets out of public response
   );
 });
 
+test("an open organizer page can start the meeting an hour later without reviving the original cookie", async (t) => {
+  const f = await fixture(t);
+  const hour = 3600000;
+  const s = await f.create({
+    startsAt: new Date(now + hour).toISOString(),
+    endsAt: new Date(now + 2 * hour).toISOString(),
+  });
+  const url = `/api/schedules/${s.id}/organizer`;
+  const poll = (cookie: string) => f.request("GET", url, undefined, cookie);
+  assert.equal((await poll(s.cookie)).cookies.length, 0);
+  t.mock.timers.setTime(now + 50 * 60000);
+  const refreshed = await poll(s.cookie);
+  assert.equal(refreshed.statusCode, 200);
+  assert.equal(refreshed.cookies.length, 1);
+  assert.equal(refreshed.cookies[0]!.httpOnly, true);
+  assert.equal(refreshed.cookies[0]!.secure, true);
+  assert.equal(refreshed.cookies[0]!.path, `/api/schedules/${s.id}`);
+  const active = cookies(refreshed);
+  assert.notEqual(active, s.cookie);
+  t.mock.timers.setTime(now + hour + 1000);
+  const expired = await poll(s.cookie);
+  assert.equal(expired.statusCode, 401);
+  assert.equal(expired.cookies.length, 0);
+  const current = await poll(active);
+  assert.equal(current.json().schedule.canStart, true);
+  assert.equal(current.cookies.length, 0);
+  await f.start({ ...s, cookie: active });
+});
+
+test("a renewed organizer session cannot outlive its link or survive recovery", async (t) => {
+  const f = await fixture(t);
+  const s = await f.create();
+  const end = now + 70 * 60000;
+  await f.store.withSchedule(s.id, (state) => {
+    state.organizerExpiresAt = end;
+    return { value: undefined };
+  });
+  const poll = (cookie: string) =>
+    f.request("GET", `/api/schedules/${s.id}/organizer`, undefined, cookie);
+  t.mock.timers.setTime(now + 50 * 60000);
+  const refreshed = await poll(s.cookie);
+  assert.equal(refreshed.cookies[0]!.maxAge, 20 * 60);
+  const active = cookies(refreshed);
+  t.mock.timers.setTime(end - 1000);
+  assert.equal((await poll(active)).cookies.length, 0);
+  const recovered = await f.request(
+    "POST",
+    `/api/admin/schedules/${s.id}/recover`,
+    {},
+    "",
+    { authorization: `Bearer ${creationKey}` },
+  );
+  assert.equal(recovered.statusCode, 200);
+  const denied = await poll(active);
+  assert.equal(denied.statusCode, 401);
+  assert.equal(denied.cookies.length, 0);
+  const exchange = await f.request(
+    "POST",
+    `/api/schedules/${s.id}/organizer-session`,
+    { capability: new URL(recovered.json().organizerUrl).hash.slice(1) },
+  );
+  assert.equal(exchange.statusCode, 200);
+  t.mock.timers.setTime(end);
+  assert.equal((await poll(cookies(exchange))).statusCode, 401);
+});
+
 test("calendar keeps UID, increments sequence, escapes text, and cancellation blocks Start", async (t) => {
   const f = await fixture(t),
     s = await f.create({ title: "A, B; \\ meeting\n" + "界".repeat(40) });

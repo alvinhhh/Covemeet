@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { Config } from "./config.js";
 import type { Meeting, Store } from "./store.js";
@@ -208,6 +208,24 @@ export function registerSchedules(
       config.secret,
       `schedule-session-v1:${s.id}:${s.organizerGeneration}:${expiry}`,
     );
+  function organizerCookie(reply: FastifyReply, s: Schedule, currentEnd = 0) {
+    const now = Date.now();
+    const expiry = Math.min(now + 3600000, s.organizerExpiresAt);
+    // The organizer page polls while waiting for Start. Only renew in the
+    // last 15 minutes, and never extend the lifetime of the organizer link.
+    if (currentEnd > now + 15 * 60000 || expiry <= currentEnd) return;
+    reply.setCookie(
+      cookieName(s.id),
+      `${s.organizerGeneration}.${expiry}.${sessionSignature(s, expiry)}`,
+      {
+        httpOnly: true,
+        secure: config.portalOrigin.startsWith("https:"),
+        sameSite: "strict",
+        path: `/api/schedules/${s.id}`,
+        maxAge: Math.floor((expiry - now) / 1000),
+      },
+    );
+  }
   function authorize(req: FastifyRequest, s: Schedule) {
     const [generation, expiry, signature, extra] = (
       req.cookies[cookieName(s.id)] ?? ""
@@ -227,6 +245,7 @@ export function registerSchedules(
         "Open the organizer link to manage this schedule",
         "SCHEDULE_ACCESS_REQUIRED",
       );
+    return end;
   }
   async function load(id: string) {
     const s = await store.getSchedule(id);
@@ -371,26 +390,21 @@ export function registerSchedules(
             "Organizer link is invalid or expired",
             "SCHEDULE_ACCESS_REQUIRED",
           );
-        const expiry = Math.min(Date.now() + 3600000, s.organizerExpiresAt);
-        reply.setCookie(
-          cookieName(id),
-          `${s.organizerGeneration}.${expiry}.${sessionSignature(s, expiry)}`,
-          {
-            httpOnly: true,
-            secure: config.portalOrigin.startsWith("https:"),
-            sameSite: "strict",
-            path: `/api/schedules/${id}`,
-            maxAge: Math.floor((expiry - Date.now()) / 1000),
-          },
-        );
+        organizerCookie(reply, s);
         return { value: { schedule: dto(s, m, true) } };
       });
     },
   );
-  app.get("/api/schedules/:id/organizer", async (req) => {
+  app.get("/api/schedules/:id/organizer", async (req, reply) => {
     const s = await load(idOf(req));
-    authorize(req, s);
-    return { schedule: dto(s, await meeting(s), true) };
+    const currentEnd = authorize(req, s);
+    const schedule = dto(s, await meeting(s), true);
+    if (
+      schedule.status === "started" ||
+      (s.status === "scheduled" && Date.now() < s.endsAt)
+    )
+      organizerCookie(reply, s, currentEnd);
+    return { schedule };
   });
   app.patch("/api/schedules/:id", async (req) => {
     const id = idOf(req),

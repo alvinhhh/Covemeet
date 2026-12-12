@@ -71,7 +71,8 @@ test("guest API retry preserves request input, cookies, verification headers and
     assert.equal(init.method, "POST");
     assert.equal(init.credentials, "same-origin");
     assert.equal(init.cache, "no-store");
-    assert.equal(init.signal, controller.signal);
+    assert.ok(init.signal && !init.signal.aborted);
+    assert.equal(init.redirect, "error");
     assert.deepEqual(JSON.parse(init.body as string), body);
     assert.deepEqual(init.headers, {
       "Content-Type": "application/json",
@@ -108,6 +109,48 @@ test("guest API retry preserves request input, cookies, verification headers and
   assert.equal(calls, 2);
   assert.deepEqual(waits, [1000]);
   assert.deepEqual(statuses, [{ delayMs: 1000, attempt: 2, attempts: 4 }]);
+});
+
+test("a hung meeting request times out, including after headers arrive", async (t) => {
+  const deadlines: AbortController[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    assert.ok(ms > 0 && ms <= 30000);
+    const controller = new AbortController();
+    deadlines.push(controller);
+    return controller.signal;
+  });
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async (_url, init: RequestInit) => {
+    requests++;
+    const held = new Promise<never>((_resolve, reject) => {
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    });
+    return requests === 1 ? held : { ok: true, json: () => held };
+  });
+  for (const path of ["/meetings/TEST/state", "/meetings/TEST/join"]) {
+    const pending = api(path, path.endsWith("join") ? { name: "guest" } : undefined);
+    await Promise.resolve();
+    deadlines.at(-1)!.abort(new DOMException("deadline", "TimeoutError"));
+    await assert.rejects(pending, /timed out/i);
+  }
+  assert.equal(requests, 2);
+});
+
+test("losing a response never returns a false success or repeats a write", async (t) => {
+  const request = t.mock.method(globalThis, "fetch", async () => new Response("{"));
+  await assert.rejects(api("/meetings/TEST/end", {}), /incomplete/i);
+  assert.equal(request.mock.callCount(), 1);
+});
+
+test("leaving the page still cancels the current API request", async (t) => {
+  const controller = new AbortController();
+  t.mock.method(globalThis, "fetch", async (_url, init: RequestInit) =>
+    new Promise((_resolve, reject) => {
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    }));
+  const pending = api("/meetings/TEST/state", undefined, undefined, controller.signal);
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
 });
 
 test("persistent busy responses stop after four attempts with bounded total wait", async () => {

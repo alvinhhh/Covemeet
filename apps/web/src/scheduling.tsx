@@ -681,12 +681,23 @@ function Organizer({
         apply(result.schedule);
         setAccessRequired(false);
         setError("");
+        return (
+          result.schedule.status === "scheduled" ||
+          result.schedule.status === "started"
+        );
       } catch (error) {
         if (current !== generation.current || signal?.aborted) return;
         if (error instanceof ApiError && error.status === 401) {
           setAccessRequired(true);
           setSchedule(undefined);
-        } else setError(messageOf(error));
+          setError("");
+          return false;
+        }
+        setError(messageOf(error));
+        if (error instanceof ApiError && error.status === 404) {
+          setSchedule(undefined);
+          return false;
+        }
       }
     },
     [id, apply],
@@ -695,8 +706,9 @@ function Organizer({
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
-      await load(controller.signal);
-      if (!controller.signal.aborted) timer = setTimeout(poll, 5000);
+      const keepPolling = await load(controller.signal);
+      if (keepPolling !== false && !controller.signal.aborted)
+        timer = setTimeout(poll, 5000);
     }
     async function begin() {
       try {
@@ -707,15 +719,19 @@ function Organizer({
             undefined,
             controller.signal,
           );
+          if (controller.signal.aborted) return;
           organizerTokens.delete(id);
           saved.current = undefined;
         }
         if (!controller.signal.aborted) await poll();
       } catch (error) {
         if (controller.signal.aborted) return;
-        organizerTokens.delete(id);
-        saved.current = undefined;
-        setAccessRequired(true);
+        if (error instanceof ApiError && [400, 401, 403, 404].includes(error.status)) {
+          organizerTokens.delete(id);
+          saved.current = undefined;
+          setPrivateLink("");
+          setAccessRequired(true);
+        }
         setError(messageOf(error));
       }
     }
@@ -770,6 +786,8 @@ function Organizer({
   }
   async function recover(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const signal = lifetime.current?.signal;
+    if (!signal || signal.aborted || busy) return;
     const key = String(
       new FormData(event.currentTarget).get("creationKey") || "",
     );
@@ -777,25 +795,28 @@ function Organizer({
     setError("");
     generation.current++;
     try {
-      await api("/admin/session", { creationKey: key });
+      await api("/admin/session", { creationKey: key }, undefined, signal);
       const result = await api<ScheduleResponse>(
         `/admin/schedules/${encodeURIComponent(id)}/recover`,
         {},
+        undefined,
+        signal,
       );
+      if (signal.aborted) return;
       if (!result.organizerUrl)
         throw new Error("Organizer link was not returned.");
       const url = organizerLink(result.organizerUrl, config, id);
-      await api(schedulePath(id, "/organizer-session"), {
-        capability: url.hash.slice(1),
-      });
+      // The old link is already revoked. Keep its replacement available if
+      // the session exchange has to be retried.
+      saved.current = { capability: url.hash.slice(1), showLink: true };
       setPrivateLink(url.href);
-      apply(result.schedule);
+      setSchedule(undefined);
       setAccessRequired(false);
       setAttempt((value) => value + 1);
     } catch (error) {
-      setError(messageOf(error));
+      if (!signal.aborted) setError(messageOf(error));
     } finally {
-      setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   }
   return (
@@ -839,7 +860,7 @@ function Organizer({
         <>
           {!error && <Message>Loading schedule…</Message>}
           {error && (
-            <button className="button" onClick={() => void load()}>
+            <button className="button" onClick={() => setAttempt((n) => n + 1)}>
               Try again
             </button>
           )}
