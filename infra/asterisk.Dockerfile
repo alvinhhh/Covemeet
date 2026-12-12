@@ -17,7 +17,7 @@ RUN curl --fail --location --retry 1 --max-time 180 "https://download.gnome.org/
     && test "$(pkg-config --modversion libxml-2.0)" = "${LIBXML2_VERSION}" \
     && install -D -m 0644 Copyright /usr/local/share/licenses/libxml2/Copyright
 WORKDIR /build
-RUN curl --fail --location --retry 3 --max-time 180 "https://downloads.asterisk.org/pub/telephony/asterisk/asterisk-${ASTERISK_VERSION}.tar.gz" -o asterisk.tar.gz \
+RUN curl --fail --location --retry 3 --max-time 180 "https://downloads.asterisk.org/pub/telephony/asterisk/old-releases/asterisk-${ASTERISK_VERSION}.tar.gz" -o asterisk.tar.gz \
     && echo "${ASTERISK_SHA256}  asterisk.tar.gz" | sha256sum --check --strict \
     && tar -xzf asterisk.tar.gz --strip-components=1 && rm asterisk.tar.gz
 COPY infra/asterisk/inbound-tls.patch /build/inbound-tls.patch
@@ -30,8 +30,16 @@ COPY infra/asterisk/prompts.sh /build/prompts.sh
 RUN sh /build/prompts.sh /staging/var/lib/asterisk/sounds/en
 
 FROM debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libsrtp2-1 zlib1g \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3t64 openssl-provider-legacy libsrtp2-1 zlib1g \
     libsqlite3-0 libjansson4 libuuid1 libedit2 libncurses6 libstdc++6 libpcre2-8-0 \
+    apt libapt-pkg7.0 libc6 libc-bin \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge '3.0.4' \
+    && for package in libc6 libc-bin; do \
+         dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$package")" ge '2.41-12+deb13u6' || exit 1; \
+       done \
+    && for package in libssl3t64 openssl-provider-legacy; do \
+         dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$package")" ge '3.5.10-1~deb13u1' || exit 1; \
+       done \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libpcre2-8-0)" ge '10.46-1~deb13u3' \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 asterisk && useradd -u 10001 -g asterisk -M -s /usr/sbin/nologin asterisk

@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile, symlink } from "node:fs/promises";
 import os from "node:os";
+import { closeSync, openSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { packRecordings, unpackRecordings } from "./recording-archive.mjs";
 import path from "node:path";
 import test from "node:test";
 import { executeBackup, parseArguments, validateArchive } from "./backup.mjs";
 
 function archive(entries = [{ name: "./", type: "5", content: "" }]) {
   const chunks = [];
-  for (const { name, type = "0", content = "fixture ciphertext", declaredSize } of entries) {
+  for (const { name, type = "0", content = "fixture ciphertext", declaredSize, edit } of entries) {
     const body = Buffer.from(content);
     const header = Buffer.alloc(512);
     const put = (offset, value) => header.write(value, offset, "ascii");
@@ -21,6 +24,7 @@ function archive(entries = [{ name: "./", type: "5", content: "" }]) {
     put(156, type);
     put(257, "ustar\0");
     put(263, "00");
+    edit?.(put);
     const checksum = header.reduce((sum, byte) => sum + byte, 0);
     put(148, checksum.toString(8).padStart(6, "0") + "\0 ");
     chunks.push(header, body, Buffer.alloc((512 - (body.length % 512)) % 512));
@@ -149,9 +153,9 @@ test("restore accepts an empty recording volume and restores the database in one
   await f.backup();
   f.calls.length = 0;
   await f.restore();
-  const extraction = f.calls.find(({ args }) => args.includes("tar"));
-  assert.ok(extraction.args.includes("--keep-old-files"));
-  assert.ok(!extraction.args.includes("--no-overwrite-dir"));
+  const extraction = f.calls.find(({ options }) => options.inputFile?.endsWith("recordings.tar"));
+  assert.ok(extraction.args.includes("node") && extraction.args.includes("--input-type=module"));
+  assert.ok(extraction.args.at(-1).includes('unpackRecordings(0, "/recordings/encrypted")'));
   const restore = f.calls.find(({ args }) => args.includes("pg_restore"));
   assert.ok(restore.args.includes("--single-transaction") && restore.args.includes("--exit-on-error"));
   assert.ok(restore.args.includes("--no-owner") && restore.args.includes("--no-acl"));
@@ -160,12 +164,27 @@ test("restore accepts an empty recording volume and restores the database in one
   assert.ok(!f.calls.some(({ args }) => args.includes("up") || args.includes("--service-ports")));
 });
 
+test("recording archives reject ambiguous fields even with a matching checksum", async (t) => {
+  const { temporary } = await fixture(t);
+  const file = path.join(temporary, "ambiguous.tar");
+  for (const [offset, value] of [
+    [0, "./recording\0suffix"],
+    [124, "0000000001\x007"],
+    [157, "\0link"],
+    [263, "01"],
+    [345, "\0prefix"],
+  ]) {
+    await writeFile(file, archive([{ name: "./recording", edit: (put) => put(offset, value) }]));
+    await assert.rejects(validateArchive(file), /archive (field padding|number|header)/);
+  }
+});
+
 test("restore refuses a nonempty database before extracting files", async (t) => {
   const f = await fixture(t, { database: "nonempty" });
   await f.backup();
   f.calls.length = 0;
   await assert.rejects(f.restore(), /empty target database/);
-  assert.ok(!f.calls.some(({ args }) => args.includes("tar") || args.includes("pg_restore")));
+  assert.ok(!f.calls.some(({ args, options }) => options.inputFile?.endsWith("recordings.tar") || args.includes("pg_restore")));
 });
 
 test("restore refuses a nonempty ciphertext volume without writing the database", async (t) => {
@@ -173,7 +192,7 @@ test("restore refuses a nonempty ciphertext volume without writing the database"
   await f.backup();
   f.calls.length = 0;
   await assert.rejects(f.restore(), /empty ciphertext volume/);
-  assert.ok(!f.calls.some(({ args }) => args.includes("tar") || args.includes("pg_restore")));
+  assert.ok(!f.calls.some(({ args, options }) => options.inputFile?.endsWith("recordings.tar") || args.includes("pg_restore")));
 });
 
 test("restore detects corruption before invoking Docker", async (t) => {
@@ -286,4 +305,68 @@ test("archive validation explicitly rejects sizes beyond the ustar file limit", 
   await assert.rejects(validateArchive(file), /8 GiB minus 1 byte/);
   await writeFile(file, archive([{ name: "./large.mprec", declaredSize: 8 * 1024 ** 3 - 1 }]));
   await assert.rejects(validateArchive(file), /Truncated recordings archive payload/);
+});
+
+function withDescriptor(file, mode, use) {
+  const fd = openSync(file, mode, 0o600);
+  try { return use(fd); } finally { closeSync(fd); }
+}
+
+test("flat recordings round trip across tar blocks and write buffers with private modes", async (t) => {
+  const { temporary } = await fixture(t);
+  const from = path.join(temporary, "from"), to = path.join(temporary, "to");
+  const output = path.join(temporary, "recordings.tar");
+  await mkdir(from);
+  await mkdir(to);
+  const originals = new Map();
+  for (const n of [0, 1, 511, 512, 513, 65535, 65536, 65537, 1048589]) {
+    const name = n + ".mprec", data = Buffer.alloc(n, n % 251);
+    originals.set(name, data);
+    await writeFile(path.join(from, name), data);
+  }
+  withDescriptor(output, "wx", (fd) => packRecordings(from, fd));
+  await validateArchive(output);
+  const external = execFileSync("tar", ["-tf", output], { encoding: "utf8" });
+  assert.deepEqual(external.trim().split("\n").sort(), [...originals.keys()].map((s) => "./" + s).sort());
+  withDescriptor(output, "r", (fd) => unpackRecordings(fd, to));
+  for (const [name, data] of originals) {
+    const file = path.join(to, name);
+    assert.deepEqual(await readFile(file), data);
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+  }
+  assert.throws(() => withDescriptor(output, "r", (fd) => unpackRecordings(fd, to)), /EEXIST/);
+});
+
+test("legacy root entries and trailing zero blocks are accepted, symbolic links cannot be followed", async (t) => {
+  const { temporary } = await fixture(t);
+  const file = path.join(temporary, "previous.tar"), dir = path.join(temporary, "volume");
+  const other = path.join(temporary, "untouched");
+  await mkdir(dir);
+  const entry = path.join(dir, "old.mprec");
+  const previous = archive([{ name: "./", type: "5", content: "" }, { name: "./old.mprec", content: "original" }]);
+  await writeFile(file, Buffer.concat([previous, Buffer.alloc(8192)]));
+  await validateArchive(file);
+  await writeFile(other, "safe");
+  await symlink(other, entry);
+  assert.throws(() => withDescriptor(file, "r", (fd) => unpackRecordings(fd, dir)), /EEXIST/);
+  assert.equal(await readFile(other, "utf8"), "safe");
+  assert.throws(() => withDescriptor(path.join(temporary, "refused.tar"), "wx", (fd) => packRecordings(dir, fd)), /flat regular files/);
+  await rm(entry);
+  withDescriptor(file, "r", (fd) => unpackRecordings(fd, dir));
+  assert.equal(await readFile(entry, "utf8"), "original");
+});
+
+test("empty backups restore cleanly, nonzero padding and entries after the end are refused", async (t) => {
+  const { temporary } = await fixture(t);
+  const dir = path.join(temporary, "empty"), file = path.join(temporary, "empty.tar");
+  await mkdir(dir);
+  withDescriptor(file, "wx", (fd) => packRecordings(dir, fd));
+  await validateArchive(file);
+  withDescriptor(file, "r", (fd) => unpackRecordings(fd, dir));
+  const damaged = archive([{ name: "./valid", content: "x" }]);
+  damaged[513] = 1;
+  await writeFile(file, damaged);
+  await assert.rejects(validateArchive(file), /padding/);
+  await writeFile(file, Buffer.concat([archive([]), archive()]));
+  await assert.rejects(validateArchive(file), /terminator/);
 });

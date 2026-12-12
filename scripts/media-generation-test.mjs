@@ -1,3 +1,4 @@
+import { verifyApplication } from "./validation/application-image.mjs";
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, writeFile, rm, access } from "node:fs/promises";
 import { spawn, execFile } from "node:child_process";
@@ -24,30 +25,7 @@ const runtime = path.join(root, "runtime/media-generation-test");
 const resultDir = path.join(root, "test-results/media-generation");
 const journalFile = path.join(runtime, "owner.json");
 const run = promisify(execFile);
-async function imageLayers(digest) {
-  const found = await run(
-    "docker",
-    ["image", "inspect", "--format", "{{.Id}}|{{json .RootFS.Layers}}", digest],
-    { timeout: 10000, maxBuffer: 16384 },
-  );
-  const [id, layers] = found.stdout.trim().split("|");
-  if (id !== digest) throw new Error("Reviewed image is unavailable");
-  return JSON.parse(layers);
-}
-const [apiLayers, fixtureLayers] = await Promise.all([
-  imageLayers(apiImage),
-  imageLayers(image),
-]);
-if (
-  !Array.isArray(apiLayers) ||
-  !Array.isArray(fixtureLayers) ||
-  apiLayers.length === 0 ||
-  fixtureLayers.length !== apiLayers.length + 1 ||
-  apiLayers.some((layer, index) => layer !== fixtureLayers[index])
-)
-  throw new Error(
-    "Fixture must extend the reviewed API image by one phone workspace layer",
-  );
+const applicationSha256 = await verifyApplication(apiImage, image);
 await mkdir(runtime, { recursive: true, mode: 0o700 });
 try {
   await access(journalFile);
@@ -137,7 +115,7 @@ try {
   await writeFile(
     path.join(resultDir, "image-relationship.json"),
     JSON.stringify(
-      { apiImage, fixtureImage: image, apiLayers, fixtureLayers },
+      { apiImage, fixtureImage: image, applicationSha256 },
       null,
       2,
     ) + "\n",

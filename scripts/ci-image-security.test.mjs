@@ -50,9 +50,9 @@ test("image scan retains every result, fails on findings/errors and verifies the
 test("reviewed source fingerprints match the declared file sets", () => {
   const repo = fileURLToPath(new URL("..", import.meta.url));
   for (const [files, expected] of [
-    [".dockerignore Dockerfile package.json package-lock.json apps/api packages", "465527b2f7580db385728c7f976f55baafe005a5292066d42cdd5ae818c7c136"],
-    [".dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml", "09544f2da8f2be7875acfe1f38c9e368c69bc5cab47b7e436e1e692d4b31f35f"],
-    [".dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml", "8591910868cbff712bbe5ac6e23de39168f01ade606f76f5e538e3bd07281ac7"],
+    [".dockerignore Dockerfile package.json package-lock.json apps/api packages", "473061a201af15f7f69a7b5068efe024df0e09a59193bda92ac1525f5e26c0f0"],
+    [".dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml", "8a5675767088e8be53bb4d7e2186362f6347ef39a8b6e88f2fa4bbc246b708b9"],
+    [".dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml", "0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033"],
   ]) {
     const digest = spawnSync("bash", ["-c",
       `git ls-files -z -- ${files} | xargs -0 sha256sum | sha256sum`],
@@ -70,17 +70,17 @@ test("reviewed image VEX requires unchanged source and binaries; new findings st
   await mkdir(bin);
   await mkdir(path.join(root, "security"));
   for (const [name, product] of [
-    ["core", "covemeet-core:generation-test"],
     ["sip", "covemeet-sip:local"],
     ["asterisk", "covemeet-asterisk:local"],
   ]) {
     const vexFile = fileURLToPath(new URL(`../security/${name}-image.vex.json`, import.meta.url));
     await copyFile(vexFile, path.join(root, `security/${name}-image.vex.json`));
     const vex = JSON.parse(await readFile(vexFile, "utf8"));
-    assert.equal(vex.statements.length, 18);
+    assert.equal(vex.statements.length, 17);
     assert.ok(vex.statements.every((statement) =>
       statement.status === "not_affected" && statement.products[0]["@id"] === product));
-    const identifiers = ["CVE-2026-84243", "CVE-2026-119373", "CVE-2026-119374", "CVE-2026-119379"];
+    const identifiers = ["CVE-2026-146837", "CVE-2026-146838", "CVE-2026-148636",
+      "CVE-2026-119373", "CVE-2026-119374", "CVE-2026-119379"];
     const additions = vex.statements.filter((statement) =>
       identifiers.includes(statement.vulnerability.name));
     assert.deepEqual(additions.map((statement) => statement.vulnerability.name).sort(), identifiers.sort());
@@ -103,13 +103,13 @@ fi
 if [ "$#" -gt 0 ]; then
   [ "\${HASH_FAIL:-}" != "\${1##*/}" ] || exit 6
   case "\${1##*/}" in
-      livekit-sip) digest=a459cf3a47ad39d3f957a2dfc3a083543e2a55576f6697a625d8bd576b0b8d8b;;
+      livekit-sip) digest=08c03ac65838e1d34b826922ce543e89575667b63d7093e9a74ba456dfa3b43c;;
       covemeet-sip-entrypoint) digest=a90205500fbd60bed950af82c7d798853365898b863efd132fa6259bf1e14a86;;
-      libc.so.6) digest=9792e3cbb541c8f44c7acf5f14f4022ea62998ecc787d326bed4d8b6547dfd92;;
-      libz.so.1) digest=85590dd58edf5445e18bc7193e5ebc01ac5841f1ae187e97705a662e90c6421e;;
+      libc.so.6) digest=c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde;;
+      libz.so.1) digest=6c13931760210e8b391b63a337dfe4071346c4ad6e3827694edb7b6989bb16dd;;
       libstdc++.so.6) digest=972bb2a18b71140dab0240f8a1f68ab3fb1d56bcd4c4f824a91b70888faf5a00;;
-      libssl.so.3) digest=9592038e92d1f41affcbb625334d0b6e788714c889104fa6d5b107cf9fd657f2;;
-      libcrypto.so.3) digest=8ae56f0a9481280a68c19f59809cd242a07a91ad7142944d21a878221992244b;;
+      libssl.so.3) digest=3a1d053113aa86882196c6d649222261e2e12cb5bc279a434952124cc4fcff20;;
+      libcrypto.so.3) digest=95b6c56e628dbd98abd9b4a3c1b1e9784352d9209a05d29eb31e11aeb20178ab;;
       libpcre2-8.so.0) digest=92e9b4167f9bbc237ca8f5526d82ee99ec9f8dbd0270ef1dd0ab24e2217f48e3;;
       libasteriskssl.so.1) digest=3fd6eb6dabc170527b79cfcf67b0097bc7beef8cd6f98f1866323750ae496520;;
       libasteriskpj.so.2) digest=6f6a1356880c1b3b8bcf18a47954e1ade48a1014fea60568f11d8db5fcac9aff;;
@@ -118,8 +118,8 @@ if [ "$#" -gt 0 ]; then
       libncurses.so.6) digest=7f7c057d4a04af01365ebf056a59521499ab4454783c4f7b74bce9f53b80b471;;
       status)
         case "$KIND" in
-          asterisk) digest=72b9f22b0f3d4d4998c70f7533d44b2379eb14be47224c4050dfb60eb4f8256e;;
-          *) digest=6267f2b1ca9c8fe84bef85c2069944c964c6f269f5dd8b903bc8639c3ea8c9f2;;
+          asterisk) digest=77b71f662e3bab8316e2ceb26ed45ae92082125063b7eadc1d3af9d7d39ad5fc;;
+          *) digest=adb1a87b61096ea8d05137ae25302d349c6fcf0ad0feae2770f0b8173b2127ed;;
         esac;;
       *) exit 9;;
   esac
@@ -146,13 +146,15 @@ if [ "\${NATIVE_IMPORT_MISMATCH:-0}" = 1 ]; then printf '%s\\n' 'U strfmon@GLIBC
     docker: `case "$1" in
   image)
     case "$4" in
+      *Config.Env*)
+        if [ "\${LOCALE_OVERRIDE:-0}" = 1 ]; then printf '%s\\n' 'LANG=secret-fixture'; fi;;
       *Architecture*)
         [ "\${INSPECT_FAIL:-0}" = 0 ] || exit 8
         if [ "\${CONFIG_MISMATCH:-0}" = 1 ]; then printf '%s\\n' 'secret-fixture'; exit 0; fi
         case "\${KIND:-core}" in
           sip) printf '%s\\n' 'amd64||["/bin/sh","/usr/local/bin/covemeet-sip-entrypoint"]|null';;
           asterisk) printf '%s\\n' 'amd64|10001:10001|["/usr/sbin/asterisk","-f","-n","-C","/etc/asterisk/asterisk.conf"]|null';;
-          *) printf '%s\\n' 'amd64|node|["node","apps/api/dist/index.js"]|["docker-entrypoint.sh"]';;
+          *) printf '%s\\n' 'amd64|node|["node","apps/api/dist/index.js"]|null';;
         esac;;
       *) printf 'sha256:%064d\\n' 1;;
     esac;;
@@ -176,13 +178,23 @@ esac`,
 case " $* " in
   *" --vex "*)
     if [ "\${NEW_HIGH:-0}" = 1 ]; then
-      printf '%s\\n' '{"matches":[{"vulnerability":{"id":"CVE-NEW","severity":"High"},"artifact":{"name":"new","version":"1"}}],"ignoredMatches":[{"vulnerability":{"id":"CVE-2026-85091"}}]}'
+      printf '%s\\n' '{"matches":[{"vulnerability":{"id":"CVE-NEW","severity":"High"},"artifact":{"name":"new","version":"1"}}],"ignoredMatches":[{"vulnerability":{"id":"CVE-2026-146837"}}]}'
       exit 2
     fi
-    printf '%s\\n' '{"matches":[],"ignoredMatches":[{"vulnerability":{"id":"CVE-2026-85091"}}]}'
+    printf '%s\\n' '{"matches":[],"ignoredMatches":[{"vulnerability":{"id":"CVE-2026-146837"}}]}'
     exit 0;;
   *)
-    printf '%s\\n' '{"matches":[{"vulnerability":{"id":"CVE-2026-85091","severity":"High"},"artifact":{"name":"zlib","version":"1"}}]}'
+    if [ "\${KIND:-core}" = core ]; then
+      if [ "\${NEW_HIGH:-0}" = 1 ]; then
+        printf '%s\\n' '{"matches":[{"vulnerability":{"id":"CVE-NEW","severity":"High"},"artifact":{"name":"new","version":"1"}}]}'
+      elif [ "\${EMPTY_REPORT:-0}" = 1 ]; then
+        printf '%s\\n' '{}'
+      else
+        printf '%s\\n' '{"matches":[]}'
+      fi
+      exit 0
+    fi
+    printf '%s\\n' '{"matches":[{"vulnerability":{"id":"CVE-2026-146837","severity":"High"},"artifact":{"name":"libc6","version":"1"}}]}'
     exit 2;;
 esac`,
   };
@@ -193,15 +205,15 @@ esac`,
   const env = {
     ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_GRYPE: path.join(bin, "grype"),
     SCAN_LOG: log,
-    SOURCE_DIGEST: "465527b2f7580db385728c7f976f55baafe005a5292066d42cdd5ae818c7c136",
+    SOURCE_DIGEST: "473061a201af15f7f69a7b5068efe024df0e09a59193bda92ac1525f5e26c0f0",
   };
   const run = (extra = {}, target = "core=covemeet-core:generation-test") => spawnSync("bash", [script, target],
     { cwd: root, env: { ...env, ...extra }, encoding: "utf8" });
 
   const reviewed = run();
   assert.equal(reviewed.status, 0, reviewed.stderr);
-  assert.match(await readFile(log, "utf8"), /--vex security\/core-image\.vex\.json/);
-  assert.equal(JSON.parse(await readFile(path.join(root, "security-results/images/core.image.json"), "utf8")).vexApplied, true);
+  assert.doesNotMatch(await readFile(log, "utf8"), /--vex/);
+  assert.equal(JSON.parse(await readFile(path.join(root, "security-results/images/core.image.json"), "utf8")).vexApplied, false);
 
   const changedSource = run({ SOURCE_DIGEST: "0".repeat(64) });
   assert.equal(changedSource.status, 1);
@@ -212,14 +224,15 @@ esac`,
   assert.equal(changedBinary.status, 1);
   assert.equal(JSON.parse(await readFile(path.join(root, "security-results/images/core.image.json"), "utf8")).vexApplied, false);
 
+  assert.equal(run({ EMPTY_REPORT: "1" }).status, 1);
   const newHigh = run({ NEW_HIGH: "1" });
   assert.equal(newHigh.status, 1);
   assert.match(newHigh.stdout, /CVE-NEW/);
-  assert.equal(JSON.parse(await readFile(path.join(root, "security-results/images/core.image.json"), "utf8")).vexApplied, true);
+  assert.equal(JSON.parse(await readFile(path.join(root, "security-results/images/core.image.json"), "utf8")).vexApplied, false);
 
   for (const [name, digest] of [
-    ["sip", "09544f2da8f2be7875acfe1f38c9e368c69bc5cab47b7e436e1e692d4b31f35f"],
-    ["asterisk", "8591910868cbff712bbe5ac6e23de39168f01ade606f76f5e538e3bd07281ac7"],
+    ["sip", "8a5675767088e8be53bb4d7e2186362f6347ef39a8b6e88f2fa4bbc246b708b9"],
+    ["asterisk", "0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033"],
   ]) {
     const result = run({ KIND: name, SOURCE_DIGEST: digest }, `${name}=covemeet-${name}:local`);
     assert.equal(result.status, 0, result.stderr);
@@ -238,7 +251,7 @@ esac`,
   const diagnosticPath = path.join(root, "security-results/images/asterisk.vex-gate.tsv");
   const diagnosticRows = async () => new Map((await readFile(diagnosticPath, "utf8")).trim().split("\n").slice(1)
     .map(line => { const [name, expected, actual, passed] = line.split("\t"); return [name, { expected, actual, passed }]; }));
-  const asteriskEnv = { KIND: "asterisk", SOURCE_DIGEST: "8591910868cbff712bbe5ac6e23de39168f01ade606f76f5e538e3bd07281ac7" };
+  const asteriskEnv = { KIND: "asterisk", SOURCE_DIGEST: "0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033" };
   assert.equal(run(asteriskEnv, "asterisk=covemeet-asterisk:local").status, 0);
   const validRows = await diagnosticRows();
   assert.equal(validRows.get("module-count").actual, "304");
@@ -251,6 +264,7 @@ esac`,
     [{ SOURCE_DIGEST: "0".repeat(64) }, "source-sha256", "0".repeat(64)],
     [{ CONFIG_MISMATCH: "1" }, "launch-config-sha256", "0".repeat(64)],
     [{ INSPECT_FAIL: "1" }, "image-inspect-exit", "8"],
+    [{ LOCALE_OVERRIDE: "1" }, "locale-or-perl-overrides", "present"],
     [{ COPY_FAIL: "/var/lib/dpkg/status" }, "copy:/var/lib/dpkg/status", "9"],
     [{ HASH_FAIL: "libc.so.6" }, "hash-exit:/usr/lib/x86_64-linux-gnu/libc.so.6", "6"],
     [{ BINARY_MISMATCH: "1" }, "sha256:/var/lib/dpkg/status", "0".repeat(64)],

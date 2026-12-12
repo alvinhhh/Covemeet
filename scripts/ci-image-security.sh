@@ -18,26 +18,26 @@ curl --fail --location --retry 1 --connect-timeout 15 --max-time 120 \
 printf '%s  %s\n' "$checksum" "$temporary/grype.tar.gz" | sha256sum --check --strict
 tar -xzf "$temporary/grype.tar.gz" -C "$temporary" grype
 
-# The core VEX applies only to the reviewed application source and native
-# runtime. A changed source file, launch configuration, or binary needs review.
-core_vex_ready() {
+# Validate the release inputs and the Linux/amd64 runtime independently of
+# the scanner. The Alpine runtime receives a full scan without a VEX filter.
+core_runtime_ready() {
   local reference=$1 image=$2 container='' result=0 directory="$temporary/core-runtime"
   [[ "$reference" == covemeet-core:generation-test ]] || return 1
   [[ -z "$(git ls-files --others --exclude-standard -- .dockerignore Dockerfile package.json package-lock.json apps/api packages)" ]] || return 1
-  [[ "$(git ls-files -z -- .dockerignore Dockerfile package.json package-lock.json apps/api packages | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1)" == 465527b2f7580db385728c7f976f55baafe005a5292066d42cdd5ae818c7c136 ]] || return 1
-  [[ "$(docker image inspect --format '{{.Architecture}}|{{.Config.User}}|{{json .Config.Cmd}}|{{json .Config.Entrypoint}}' "$image")" == 'amd64|node|["node","apps/api/dist/index.js"]|["docker-entrypoint.sh"]' ]] || return 1
+  [[ "$(git ls-files -z -- .dockerignore Dockerfile package.json package-lock.json apps/api packages | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1)" == 473061a201af15f7f69a7b5068efe024df0e09a59193bda92ac1525f5e26c0f0 ]] || return 1
+  [[ "$(docker image inspect --format '{{.Architecture}}|{{.Config.User}}|{{json .Config.Cmd}}|{{json .Config.Entrypoint}}' "$image")" == 'amd64|node|["node","apps/api/dist/index.js"]|null' ]] || return 1
   mkdir -p "$directory"
   container=$(docker create "$image") || return 1
-  docker cp -L "$container:/usr/local/bin/node" "$directory/node" || result=1
-  docker cp -L "$container:/usr/lib/x86_64-linux-gnu/libc.so.6" "$directory/libc.so.6" || result=1
-  docker cp -L "$container:/usr/lib/x86_64-linux-gnu/libstdc++.so.6" "$directory/libstdc++.so.6" || result=1
-  docker cp -L "$container:/usr/lib/x86_64-linux-gnu/libz.so.1" "$directory/libz.so.1" || result=1
+  for file in /usr/local/bin/node /lib/ld-musl-x86_64.so.1 /usr/lib/libstdc++.so.6 \
+      /usr/lib/libgcc_s.so.1; do
+    docker cp -L "$container:$file" "$directory/${file##*/}" || result=1
+  done
   if [[ $result -eq 0 ]]; then
     (cd "$directory" && printf '%s\n' \
-      'e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb  node' \
-      '9792e3cbb541c8f44c7acf5f14f4022ea62998ecc787d326bed4d8b6547dfd92  libc.so.6' \
-      '972bb2a18b71140dab0240f8a1f68ab3fb1d56bcd4c4f824a91b70888faf5a00  libstdc++.so.6' \
-      '85590dd58edf5445e18bc7193e5ebc01ac5841f1ae187e97705a662e90c6421e  libz.so.1' \
+      '4b59b8e3f3fc8e01b0ae306bc62a5e1ab33f5dd3b37e48de6af0da6a75b7d5aa  node' \
+      'cc3e02006173e4d7c11c5d37deded8749cfe7786f71a70a5c87fa6f509714647  ld-musl-x86_64.so.1' \
+      '7b0bcdd718be1b74e7fe64873eb46798a0020cac52f216e9be95a0aea4d47145  libstdc++.so.6' \
+      '5ea51dd885b6fc691eccc569d0bda739204204f6161e97075b26dc9c050d1ca1  libgcc_s.so.1' \
       | sha256sum --check --strict --status) || result=1
   fi
   docker rm "$container" >/dev/null || result=1
@@ -66,32 +66,32 @@ phone_vex_ready() {
     sip)
       gate_equal reference covemeet-sip:local "$reference" "$diagnostics" || return 1
       set -- .dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml
-      expected_source=09544f2da8f2be7875acfe1f38c9e368c69bc5cab47b7e436e1e692d4b31f35f
+      expected_source=8a5675767088e8be53bb4d7e2186362f6347ef39a8b6e88f2fa4bbc246b708b9
       expected_config='amd64||["/bin/sh","/usr/local/bin/covemeet-sip-entrypoint"]|null'
-      files='a459cf3a47ad39d3f957a2dfc3a083543e2a55576f6697a625d8bd576b0b8d8b /usr/bin/livekit-sip
+      files='08c03ac65838e1d34b826922ce543e89575667b63d7093e9a74ba456dfa3b43c /usr/bin/livekit-sip
 a90205500fbd60bed950af82c7d798853365898b863efd132fa6259bf1e14a86 /usr/local/bin/covemeet-sip-entrypoint
-9792e3cbb541c8f44c7acf5f14f4022ea62998ecc787d326bed4d8b6547dfd92 /usr/lib/x86_64-linux-gnu/libc.so.6
-85590dd58edf5445e18bc7193e5ebc01ac5841f1ae187e97705a662e90c6421e /usr/lib/x86_64-linux-gnu/libz.so.1
+c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde /usr/lib/x86_64-linux-gnu/libc.so.6
+6c13931760210e8b391b63a337dfe4071346c4ad6e3827694edb7b6989bb16dd /usr/lib/x86_64-linux-gnu/libz.so.1
 972bb2a18b71140dab0240f8a1f68ab3fb1d56bcd4c4f824a91b70888faf5a00 /usr/lib/x86_64-linux-gnu/libstdc++.so.6
-9592038e92d1f41affcbb625334d0b6e788714c889104fa6d5b107cf9fd657f2 /usr/lib/x86_64-linux-gnu/libssl.so.3
-8ae56f0a9481280a68c19f59809cd242a07a91ad7142944d21a878221992244b /usr/lib/x86_64-linux-gnu/libcrypto.so.3
+3a1d053113aa86882196c6d649222261e2e12cb5bc279a434952124cc4fcff20 /usr/lib/x86_64-linux-gnu/libssl.so.3
+95b6c56e628dbd98abd9b4a3c1b1e9784352d9209a05d29eb31e11aeb20178ab /usr/lib/x86_64-linux-gnu/libcrypto.so.3
 92e9b4167f9bbc237ca8f5526d82ee99ec9f8dbd0270ef1dd0ab24e2217f48e3 /usr/lib/x86_64-linux-gnu/libpcre2-8.so.0
-6267f2b1ca9c8fe84bef85c2069944c964c6f269f5dd8b903bc8639c3ea8c9f2 /var/lib/dpkg/status'
+adb1a87b61096ea8d05137ae25302d349c6fcf0ad0feae2770f0b8173b2127ed /var/lib/dpkg/status'
       ;;
     asterisk)
       gate_equal reference covemeet-asterisk:local "$reference" "$diagnostics" || return 1
       set -- .dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml
-      expected_source=8591910868cbff712bbe5ac6e23de39168f01ade606f76f5e538e3bd07281ac7
+      expected_source=0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033
       expected_config='amd64|10001:10001|["/usr/sbin/asterisk","-f","-n","-C","/etc/asterisk/asterisk.conf"]|null'
       files='3fd6eb6dabc170527b79cfcf67b0097bc7beef8cd6f98f1866323750ae496520 /usr/lib/libasteriskssl.so.1
 6f6a1356880c1b3b8bcf18a47954e1ade48a1014fea60568f11d8db5fcac9aff /usr/lib/libasteriskpj.so.2
-9792e3cbb541c8f44c7acf5f14f4022ea62998ecc787d326bed4d8b6547dfd92 /usr/lib/x86_64-linux-gnu/libc.so.6
+c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde /usr/lib/x86_64-linux-gnu/libc.so.6
 972bb2a18b71140dab0240f8a1f68ab3fb1d56bcd4c4f824a91b70888faf5a00 /usr/lib/x86_64-linux-gnu/libstdc++.so.6
-85590dd58edf5445e18bc7193e5ebc01ac5841f1ae187e97705a662e90c6421e /usr/lib/x86_64-linux-gnu/libz.so.1
+6c13931760210e8b391b63a337dfe4071346c4ad6e3827694edb7b6989bb16dd /usr/lib/x86_64-linux-gnu/libz.so.1
 621fb67b4f6f9acc78c7777d1937ce6baf7104be4a7726b28321c5c6f6e05c3a /usr/local/lib/libxml2.so.16
 4cde661dc336a1a835e605532086c629f6279a312374c91795215b8489ad4bcf /usr/lib/x86_64-linux-gnu/libedit.so.2
 7f7c057d4a04af01365ebf056a59521499ab4454783c4f7b74bce9f53b80b471 /usr/lib/x86_64-linux-gnu/libncurses.so.6
-72b9f22b0f3d4d4998c70f7533d44b2379eb14be47224c4050dfb60eb4f8256e /var/lib/dpkg/status'
+77b71f662e3bab8316e2ceb26ed45ae92082125063b7eadc1d3af9d7d39ad5fc /var/lib/dpkg/status'
       # Upstream embeds the build date, host and kernel in asterisk and
       # func_version.so. The other 303 modules retain exact reviewed hashes.
       modules=df3f803bc4f92b7128a1519d1021ceffbe52bf8211b937fb318fdda1d0cc690e
@@ -119,6 +119,11 @@ a90205500fbd60bed950af82c7d798853365898b863efd132fa6259bf1e14a86 /usr/local/bin/
   gate_equal actual-config-hash-exit 0 "$code" "$diagnostics" || return 1
   gate_equal launch-config-sha256 "$hash" "$copied" "$diagnostics" || return 1
   [[ "$actual" == "$expected_config" ]] || return 1
+  code=0
+  actual=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" 2>/dev/null |
+    awk '/^(LANG|LANGUAGE|LC_[A-Z_]+|NLSPATH|LOCPATH|GCONV_PATH|PERL5LIB|PERL5OPT)=/ { found=1 } END { print found ? "present" : "absent" }') || code=$?
+  gate_equal environment-inspect-exit 0 "$code" "$diagnostics" || return 1
+  gate_equal locale-or-perl-overrides absent "$actual" "$diagnostics" || return 1
   mkdir -p "$directory"
   code=0
   container=$(docker create "$image" 2>/dev/null) || code=$?
@@ -179,7 +184,7 @@ a90205500fbd60bed950af82c7d798853365898b863efd132fa6259bf1e14a86 /usr/local/bin/
       nm -D --undefined-only "$path" > "$output/$kind.$name.imports.txt" 2>/dev/null || code=$?
       gate_equal "nm:$name" 0 "$code" "$diagnostics" || result=1
       code=0
-      actual=$(awk '{ name=$NF; sub(/@.*/, "", name); if (name ~ /^(gzwrite|gzprintf|gzvprintf|ns_printrr|ns_sprintrr|ns_sprintrrf|fp_nquery|strfmon|strfmon_l|acl_get_file|acl_set_file|acl_delete_def_file|acl_copy_file)$/) bad=1 } END { print bad ? "present" : "absent" }' "$output/$kind.$name.imports.txt") || code=$?
+      actual=$(awk '{ name=$NF; sub(/@.*/, "", name); if (name ~ /^(catopen|gzwrite|gzprintf|gzvprintf|ns_printrr|ns_sprintrr|ns_sprintrrf|fp_nquery|strfmon|strfmon_l|acl_get_file|acl_set_file|acl_delete_def_file|acl_copy_file)$/) bad=1 } END { print bad ? "present" : "absent" }' "$output/$kind.$name.imports.txt") || code=$?
       gate_equal "import-check-exit:$name" 0 "$code" "$diagnostics" || result=1
       gate_equal "forbidden-imports:$name" absent "$actual" "$diagnostics" || result=1
       code=0
@@ -207,9 +212,13 @@ for target in "$@"; do
     continue
   fi
   assessed=false
-  if [[ "$name" == core || "$name" == sip || "$name" == asterisk ]]; then
-    if { [[ "$name" == core ]] && core_vex_ready "$reference" "$image"; } ||
-       { [[ "$name" != core ]] && phone_vex_ready "$name" "$reference" "$image"; }; then
+  if [[ "$name" == core ]]; then
+    if ! core_runtime_ready "$reference" "$image"; then
+      echo "core: runtime or source fingerprint changed; review is required" >&2
+      status=1
+    fi
+  elif [[ "$name" == sip || "$name" == asterisk ]]; then
+    if phone_vex_ready "$name" "$reference" "$image"; then
       assessed=true
     else
       echo "$name: reviewed image/source fingerprint changed; scan is unfiltered and review is required" >&2
@@ -229,9 +238,12 @@ for target in "$@"; do
   node - "$name" "$output/$name.grype.json" <<'NODE' || status=1
 try {
   const report = JSON.parse(require("node:fs").readFileSync(process.argv[3], "utf8"));
-  for (const { vulnerability: v, artifact: a } of report.matches ?? [])
-    if (["High", "Critical"].includes(v.severity))
+  if (!Array.isArray(report.matches)) throw new Error("Invalid scan report");
+  for (const { vulnerability: v, artifact: a } of report.matches)
+    if (["High", "Critical"].includes(v.severity)) {
+      process.exitCode = 1;
       console.log(JSON.stringify({ image: process.argv[2], id: v.id, severity: v.severity, artifact: { name: a.name, version: a.version }, fix: { versions: v.fix?.versions ?? [] } }));
+    }
 } catch { console.error(`${process.argv[2]}: scan report unavailable`); process.exitCode = 1; }
 NODE
   if [[ $result -ne 0 ]]; then status=1; fi

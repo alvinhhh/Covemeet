@@ -2,7 +2,9 @@
 // and a temporary container CA. No deployment env file or data is mounted.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { SignalResponse } from "@livekit/protocol";
+import { WebSocket } from "ws";
 import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
@@ -169,12 +171,28 @@ async function client(project) {
     "edge",
     "sh",
     "-euc",
-    "for i in $(seq 1 20); do if test -s /data/caddy/pki/authorities/local/root.crt; then cat /data/caddy/pki/authorities/local/root.crt; exit 0; fi; sleep 0.5; done; exit 1",
+    // The CA is created before the leaf certificates. Wait for both SNI names
+    // before making the first TLS connection, even on a busy test machine.
+    `for i in $(seq 1 60); do
+       root=/data/caddy/pki/authorities/local/root.crt
+       ready=1
+       for host do
+         path=/data/caddy/certificates/local/$host/$host
+         if ! test -s "$path.crt" || ! test -s "$path.key"; then ready=0; fi
+       done
+       if test "$ready" = 1 && test -s "$root"; then cat "$root"; exit 0; fi
+       sleep 0.5
+     done
+     exit 1`,
+    "wait-for-certificates",
+    new URL(site).hostname,
+    new URL(portal).hostname,
   );
-  return (path, origin = site, body) =>
+  const api = (path, origin = site, body, cookie) =>
     new Promise((resolve, reject) => {
       const host = new URL(origin).hostname;
       const headers = { Host: host };
+      if (cookie) headers.Cookie = cookie;
       if (body)
         Object.assign(headers, {
           Origin: origin,
@@ -213,6 +231,120 @@ async function client(project) {
       request.on("error", reject);
       request.end(body ? JSON.stringify(body) : undefined);
     });
+  api.connect = (grant, cookie, revoked = false) => connect(port, ca, grant, cookie, revoked);
+  return api;
+}
+
+function sessionCookie(response, name) {
+  assert.equal(response.status, 200);
+  const raw = response.headers["set-cookie"]?.find((line) => line.startsWith(name + "="));
+  assert.ok(raw, "Missing session cookie");
+  for (const flag of ["Secure", "HttpOnly", "SameSite=Strict"])
+    assert.ok(raw.split(/;\s*/).includes(flag), "Missing cookie attribute: " + flag);
+  return raw.split(";")[0];
+}
+
+async function connect(port, ca, grant, cookie, revoked) {
+  assert.equal(grant.url, site.replace(/^https/, "wss"));
+  const host = new URL(site).hostname;
+  const url = new URL(`wss://127.0.0.1:${port}/rtc?protocol=15&sdk=js&auto_subscribe=1`);
+  url.searchParams.set("access_token", grant.token);
+  const socket = new WebSocket(url, {
+    ca, servername: host, origin: site, headers: { Host: host, Cookie: cookie },
+    minVersion: "TLSv1.3", handshakeTimeout: 8000, maxPayload: 1024 * 1024,
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("No LiveKit join response")), 12000);
+      socket.once("unexpected-response", (_request, response) => {
+        clearTimeout(timer);
+        response.resume();
+        if (revoked && response.statusCode === 403) return resolve();
+        reject(new Error("Unexpected signaling HTTP status " + response.statusCode));
+      });
+      socket.once("open", () => {
+        if (revoked) reject(new Error("Revoked session upgraded to WebSocket"));
+      });
+      socket.once("error", () => reject(new Error("Signaling connection failed")));
+      socket.once("close", () => {
+        clearTimeout(timer);
+        reject(new Error("Signaling closed before join"));
+      });
+      socket.on("message", (data, binary) => {
+        try {
+          const response = binary
+            ? SignalResponse.fromBinary(data)
+            : SignalResponse.fromJsonString(data.toString());
+          if (response.message.case !== "join") return;
+          assert.ok(grant.mediaIdentity && response.message.value.participant?.identity === grant.mediaIdentity);
+          clearTimeout(timer);
+          resolve();
+        } catch {
+          reject(new Error("Invalid LiveKit join response"));
+        }
+      });
+    });
+  } finally {
+    socket.terminate();
+  }
+}
+
+async function startRestoredMeeting(api, path, session, password) {
+  const schedule = session.data.schedule;
+  const organizer = sessionCookie(session, "mp_schedule_" + schedule.id);
+  const start = await api(path + "/start", portal, {
+    expectedRevision: schedule.revision, requestId: randomUUID(),
+  }, organizer);
+  assert.equal(start.status, 200);
+  const entry = new URL(start.data.hostUrl);
+  assert.equal(entry.origin, site);
+  assert.match(entry.pathname, /^\/host\/[A-Z0-9]+$/);
+  const code = entry.pathname.split("/")[2];
+  const room = "/api/meetings/" + code;
+  const host = sessionCookie(await api(room + "/host", site, {
+    token: entry.hash.slice(1),
+  }), "mp_" + code);
+  const joined = await api(room + "/join", site, { name: "Guest", password });
+  const guest = sessionCookie(joined, "mp_" + code);
+  assert.ok(guest !== host);
+  assert.equal((await api(room + "/media", site, {}, guest)).status, 403);
+  const action = room + "/participants/" + joined.data.participantId + "/action";
+  assert.equal((await api(action, site, { action: "admit" }, host)).status, 200);
+  const media = await api(room + "/media", site, {}, guest);
+  assert.equal(media.status, 200);
+  await api.connect(media.data, guest);
+  check("restored organizer admitted a waiting guest and joined LiveKit over WSS");
+  stage = "kick and restart the app";
+  assert.equal((await api(action, site, { action: "kick" }, host)).status, 200);
+  const appId = await compose(recovered, "ps", "-q", "app");
+  const startedAt = () => docker("inspect", "--format", "{{.State.StartedAt}}", appId);
+  const before = await startedAt();
+  await compose(recovered, "restart", "-t", "8", "app");
+  assert.notEqual(await startedAt(), before);
+  const deadline = Date.now() + 45000;
+  let ready;
+  do {
+    await delay(1000);
+    ready = await api("/api/ready");
+  } while ([502, 503].includes(ready.status) && Date.now() < deadline);
+  assert.equal(ready.status, 200);
+  stage = "verify access after app restart";
+  const { exp } = JSON.parse(Buffer.from(media.data.token.split(".")[1], "base64url").toString());
+  assert.ok(exp * 1000 > Date.now() + 12000, "Guest token expired before revocation check");
+  assert.equal((await api(room + "/media", site, {}, guest)).status, 403);
+  await api.connect(media.data, guest, true);
+  const newGuest = await api(room + "/join", site, { name: "Guest rejoining", password }, guest);
+  const fresh = sessionCookie(newGuest, "mp_" + code);
+  assert.ok(fresh !== guest && newGuest.data.participantId !== joined.data.participantId);
+  assert.equal((await api(room + "/state", site, undefined, fresh)).data.me.status, "waiting");
+  const readmit = room + "/participants/" + newGuest.data.participantId + "/action";
+  assert.equal((await api(readmit, site, { action: "admit" }, host)).status, 200);
+  for (const cookie of [host, fresh]) {
+    const grant = await api(room + "/media", site, {}, cookie);
+    assert.equal(grant.status, 200);
+    await api.connect(grant.data, cookie);
+  }
+  assert.equal((await api(room + "/end", site, {}, host)).status, 200);
 }
 
 const recording = String.raw`
@@ -259,6 +391,7 @@ try {
     "scripts/bootstrap.mjs",
     "scripts/production.mjs",
     "scripts/backup.mjs",
+    "scripts/recording-archive.mjs",
     "infra/compose.production.yaml",
     "infra/compose.edge.yaml",
     "infra/Caddyfile.example",
@@ -327,11 +460,12 @@ try {
   );
   check("verified HTTPS on both names, private internal routes, unprivileged database user and TLS");
   stage = "create schedule and recording";
+  const password = randomBytes(24).toString("hex");
   const schedule = await api("/api/schedules", portal, {
     title: "Recovery test",
     hostName: "Operator",
     mode: "meeting",
-    password: randomBytes(24).toString("hex"),
+    password,
     creationKey: values.CREATION_KEY,
     timeZone: "UTC",
     startsAt: new Date().toISOString(),
@@ -395,6 +529,9 @@ try {
   check(
     "fresh volumes restored, organizer access and every decrypted byte verified, raw spool excluded",
   );
+  stage = "start restored schedule and join through the HTTPS edge";
+  await startRestoredMeeting(restored, path, session, password);
+  check("kick survived an API restart with an unexpired grant, host and readmitted guest joined over WSS and ended the call");
 } catch (error) {
   console.error("FAIL " + stage, error.message);
   for (const project of created) {

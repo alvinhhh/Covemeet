@@ -77,7 +77,11 @@ Omit `infra/compose.edge.yaml` for a proxy already running on the same host. Rou
 
 ### Optional recording
 
+Budget [at least four CPUs and 4 GB of memory for Egress](https://docs.livekit.io/transport/self-hosting/egress/#requirements) in addition to the meeting services and space for the recording spool. Under load, check playback and compare audio and video duration on a downloaded recording.
+
 Leave `RECORDING_ENABLED=false` unless you operate a recorder. Configure SMTP with a verified sender and TLS, set `RECORDING_ENABLED=true` and configure [key ownership and storage](recording-storage.md). The Egress profile needs `SYS_ADMIN` for its browser sandbox. Review that privilege on a dedicated machine before enabling the profile. The shared raw spool is a 4 GiB tmpfs. Use disabled or encrypted swap, budget for worker memory as well as scratch space, and drain recording jobs before stopping services.
+
+Run the [recording test](recording-test.md) with the images you plan to deploy. Leave CPU headroom for Egress to launch Chrome and encode 720p video at 24 fps. If startup times out, check CPU, memory and recorder logs before retrying. Wait for a failed or completed state before starting another capture.
 
 ```sh
 covemeet_compose --profile egress build egress
@@ -146,7 +150,7 @@ Build the application and meeting server from the same revision. Review dependen
 
 | Component  | Pin                     | Source                                                             |
 | ---------- | ----------------------- | ------------------------------------------------------------------ |
-| Node.js    | `24.22.1-trixie-slim` | [Official image](https://hub.docker.com/_/node)                    |
+| Node.js    | `24.24.0-alpine` | [Official image](https://hub.docker.com/_/node)                    |
 | PostgreSQL | `17.11-alpine3.23`      | [Official image](https://hub.docker.com/_/postgres)                |
 | Redis      | `8.2.10-alpine3.22`     | [Official image](https://hub.docker.com/_/redis)                   |
 | LiveKit    | `v1.13.7`               | [Release](https://github.com/livekit/livekit/releases/tag/v1.13.7) |
@@ -155,4 +159,4 @@ Build the application and meeting server from the same revision. Review dependen
 
 The core repository is public under Apache-2.0; the proprietary hosted repository remains private. Check dependency obligations for packaged releases: Redis 8 has a choice of licenses that must be reviewed for the distribution and hosting model. [Redis licensing](https://redis.io/legal/licenses/)
 
-The meeting-server image is built from `infra/livekit.Dockerfile`: LiveKit 1.13.7 rebuilt with Go 1.26.9, `golang.org/x/net` 0.60.0 and OpenTelemetry 1.45.0. Its static runtime includes certificate roots and timezone data without a shell or shared libraries. Build it with the other Compose services; the CI media and phone tests use the same recipe.
+The meeting-server image is built from `infra/livekit.Dockerfile`: LiveKit 1.13.7 rebuilt with Go 1.26.12, `golang.org/x/net` 0.65.0, Pion DTLS 3.1.16 and OpenTelemetry 1.48.0. Its static runtime includes certificate roots and timezone data without a shell or shared libraries. Build it with the other Compose services; the CI media and phone tests use the same recipe.

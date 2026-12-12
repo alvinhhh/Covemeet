@@ -3,11 +3,11 @@ import { createHash } from "node:crypto";
 import { createReadStream, openSync, closeSync } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { unpackRecordings } from "./recording-archive.mjs";
 import { fileURLToPath } from "node:url";
 
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const names = ["database.dump", "recordings.tar"];
-const archiveFileLimit = 0o77777777777;
 const inside = (root, value) => value === root || value.startsWith(`${root}${path.sep}`);
 const ensure = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -72,83 +72,22 @@ async function sha256(file) {
   return hash.digest("hex");
 }
 
-// The ciphertext volume contains flat files. Accept only ordinary ustar files,
-// never links, device entries, extended headers, or paths outside that volume.
 export async function validateArchive(file) {
   const handle = await open(file, "r");
   try {
     const { size } = await handle.stat();
     ensure(size >= 1024 && size % 512 === 0, "Invalid recordings archive length");
-    const seen = new Set();
-    let position = 0,
-      zeros = 0;
-    const header = Buffer.alloc(512);
-    while (position < size) {
-      ensure(
-        (await handle.read(header, 0, 512, position)).bytesRead === 512,
-        "Truncated recordings archive",
-      );
-      position += 512;
-      if (header.every((byte) => byte === 0)) {
-        zeros++;
-        continue;
-      }
-      ensure(zeros === 0, "Unexpected data after recordings archive terminator");
-      const field = (start, length) =>
-        header
-          .subarray(start, start + length)
-          .toString("latin1")
-          .replace(/\0.*$/s, "");
-      const octal = (start, length) => {
-        const value = field(start, length).trim();
-        ensure(/^[0-7]+$/.test(value), "Invalid recordings archive number");
-        const result = Number.parseInt(value, 8);
-        ensure(Number.isSafeInteger(result), "Recordings archive entry is too large");
-        return result;
-      };
-      const stored = octal(148, 8);
-      let checksum = 0;
-      for (let index = 0; index < 512; index++)
-        checksum += index >= 148 && index < 156 ? 32 : header[index];
-      ensure(stored === checksum, "Recordings archive header checksum mismatch");
-      ensure(
-        field(257, 6) === "ustar" && !field(345, 155) && !field(157, 100),
-        "Unsupported recordings archive header",
-      );
-      const name = field(0, 100),
-        type = header[156];
-      const root = [".", "./"].includes(name) && type === 53;
-      const regular = (type === 48 || type === 0) && /^\.\/[A-Za-z0-9][A-Za-z0-9._-]{0,96}$/.test(name);
-      ensure(root || regular, "Recordings archive contains an unsafe name or file type");
-      ensure(!seen.has(name), "Recordings archive contains duplicate names");
-      seen.add(name);
-      const bytes = octal(124, 12);
-      ensure(
-        bytes <= archiveFileLimit,
-        "Recordings archive exceeds the 8 GiB minus 1 byte per-file limit",
-      );
-      ensure(!root || bytes === 0, "Invalid recordings archive directory");
-      position += Math.ceil(bytes / 512) * 512;
-      ensure(position <= size, "Truncated recordings archive payload");
-    }
-    ensure(zeros >= 2, "Missing recordings archive terminator");
+    unpackRecordings(handle.fd);
   } finally {
     await handle.close();
   }
 }
 
-const ciphertextExport = `
-  const fs = require('node:fs');
-  const entries = fs.readdirSync('/recordings/encrypted', {withFileTypes:true});
-  if (entries.some((entry) => !entry.isFile() || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,96}$/.test(entry.name))) {
-    throw new Error('Ciphertext volume must contain only flat regular files');
-  }
-  if (entries.some((entry) => fs.lstatSync('/recordings/encrypted/' + entry.name).size > ${archiveFileLimit})) {
-    throw new Error('Backup supports ciphertext files up to 8 GiB minus 1 byte');
-  }
-  const result = require('node:child_process').spawnSync('tar', ['--format=ustar', '--hard-dereference', '-C', '/recordings/encrypted', '-cf', '-', '.'], {stdio:'inherit'});
-  process.exit(result.status ?? 1);
-`;
+// Send the same reviewed parser into the isolated volume container without
+// mounting the checkout, the backup directory or any configuration files.
+const archiveCode = await readFile(new URL("./recording-archive.mjs", import.meta.url), "utf8");
+const exportFiles = archiveCode + '\npackRecordings("/recordings/encrypted", 1);';
+const importFiles = archiveCode + '\nunpackRecordings(0, "/recordings/encrypted");';
 const emptyDatabase = `SELECT CASE WHEN
   EXISTS(SELECT FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('public','information_schema')) OR
   EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema') OR
@@ -319,7 +258,7 @@ export async function executeBackup(
       ],
       { outputFile: path.join(canonical, "database.dump") },
     );
-    await volume("node", ["-e", ciphertextExport], {
+    await volume("node", ["--input-type=module", "-e", exportFiles], {
       outputFile: path.join(canonical, "recordings.tar"),
     });
     await validateArchive(path.join(canonical, "recordings.tar"));
@@ -356,16 +295,8 @@ export async function executeBackup(
     ]);
     ensure(files.trim() === "0", "Restore requires an empty ciphertext volume");
     await volume(
-      "tar",
-      [
-        "-C",
-        "/recordings/encrypted",
-        "--no-same-owner",
-        "--no-same-permissions",
-        "--keep-old-files",
-        "-xf",
-        "-",
-      ],
+      "node",
+      ["--input-type=module", "-e", importFiles],
       { inputFile: path.join(canonical, "recordings.tar") },
     );
     await command(
