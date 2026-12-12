@@ -4,9 +4,9 @@ This opt-in test runs the existing `scripts/validation/media-controls.mjs` again
 
 The fixture has no host ports, outbound internet access, real email recipients, cameras, microphones or speakers. It generates silent video by default. Egress runs Chrome with its sandbox enabled and uses the production container's `SYS_ADMIN` capability. This test uses internal HTTP. Use the separate browser and transport tests for TLS and TURN.
 
-Use a local Docker socket with at least six CPUs and 6 GiB of memory available to Docker. Prefer eight CPUs and 8 GiB. Stop competing builds and run one media fixture at a time. Egress can use up to 4.5 CPUs and 4 GiB of memory, including 1 GiB of shared memory. See the [LiveKit requirements](https://docs.livekit.io/transport/self-hosting/egress/#requirements). All database, raw, and encrypted storage is volatile. The overall deadline is twelve minutes, followed by bounded diagnostics and cleanup (up to about two additional minutes).
+Use a local Docker socket with at least six CPUs and 6 GiB of memory available to Docker. Prefer eight CPUs and 8 GiB. A dedicated Linux test machine can run this check with four CPUs and 12 GiB when no other containers are running. Stop competing builds and run one media fixture at a time. Egress can use up to 4.5 CPUs and 4 GiB of memory, including 1 GiB of shared memory. See the [LiveKit requirements](https://docs.livekit.io/transport/self-hosting/egress/#requirements). All database, raw, and encrypted storage is volatile. Egress allows Chrome up to 45 seconds to start and keeps a two-second buffer for PulseAudio capture. The overall deadline is twelve minutes, followed by bounded diagnostics and cleanup (up to about two additional minutes).
 
-Build or fetch reviewed images separately. The app and Egress images must use UID 1000, matching the production spool owner. Build the API and native test peer from the same revision. The runner verifies the application files and lockfile match before it starts. Use the repository's LiveKit build and UID-1000 Egress build (`infra/livekit.Dockerfile` and `infra/egress.Dockerfile`). Supported sidecars are PostgreSQL 17.11 Alpine, Redis 8.2.10 Alpine, Mailpit 1.31.4, and the Alpine Caddy image used by `infra/compose.edge.yaml`. Egress uses the repository's 1.14.1 base. Do not substitute an image that disables the Chrome sandbox.
+Build or fetch reviewed images separately. The app and Egress images must use UID 1000, matching the production spool owner. Build the API and native test peer from the same revision. The runner verifies the application files and lockfile match before it starts. Use the repository's LiveKit and UID-1000 Egress builds (`infra/livekit.Dockerfile` and `infra/egress.Dockerfile`), plus the patched production PostgreSQL, Redis and Caddy builds below. Mailpit remains at 1.31.4. The Egress 1.15.0 build includes the rebuilt server and embedded room-composite templates, updated browser/runtime packages and LiveKit's GStreamer 1.24.13. Do not substitute an image that disables the Chrome sandbox.
 
 Build the images from the repository root and resolve each one to a local image ID.
 
@@ -15,18 +15,18 @@ docker build -t covemeet:reviewed .
 docker build --target media-generation-test -t covemeet:native-test .
 docker build -f infra/livekit.Dockerfile -t covemeet-livekit:reviewed .
 docker build -f infra/egress.Dockerfile -t covemeet-egress:reviewed .
-docker pull postgres:17.11-alpine3.23
-docker pull redis:8.2.10-alpine3.22
+docker build -f infra/postgres.Dockerfile -t covemeet-postgres:17.12-alpine3.24 .
+docker build -f infra/redis.Dockerfile -t covemeet-redis:8.2.13-alpine3.22 .
 docker pull axllent/mailpit:v1.31.4
-docker pull caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
+docker build -f infra/caddy-local.Dockerfile -t covemeet-caddy:2.11.9 .
 export RECORDING_TEST_RUNNER_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet:native-test)"
 export RECORDING_TEST_APP_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet:reviewed)"
 export RECORDING_TEST_LIVEKIT_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet-livekit:reviewed)"
 export RECORDING_TEST_EGRESS_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet-egress:reviewed)"
-export RECORDING_TEST_POSTGRES_IMAGE="$(docker image inspect --format '{{.Id}}' postgres:17.11-alpine3.23)"
-export RECORDING_TEST_REDIS_IMAGE="$(docker image inspect --format '{{.Id}}' redis:8.2.10-alpine3.22)"
+export RECORDING_TEST_POSTGRES_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet-postgres:17.12-alpine3.24)"
+export RECORDING_TEST_REDIS_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet-redis:8.2.13-alpine3.22)"
 export RECORDING_TEST_MAILPIT_IMAGE="$(docker image inspect --format '{{.Id}}' axllent/mailpit:v1.31.4)"
-export RECORDING_TEST_CADDY_IMAGE="$(docker image inspect --format '{{.Id}}' caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5)"
+export RECORDING_TEST_CADDY_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet-caddy:2.11.9)"
 node scripts/recording-test.mjs --execute-reviewed-fixture
 ```
 

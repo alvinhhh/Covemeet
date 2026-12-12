@@ -53,7 +53,10 @@ services:
       start_period: 30s
       retries: 3
   postgres:
-    image: postgres:17.11-alpine3.23
+    image: ${COVEMEET_POSTGRES_IMAGE:-covemeet-postgres:17.12-alpine3.24}
+    build:
+      context: ..
+      dockerfile: infra/postgres.Dockerfile
     entrypoint: ["/bin/sh", "/etc/postgresql/start.sh"]
     command:
       - postgres
@@ -97,7 +100,10 @@ services:
       retries: 12
     restart: unless-stopped
   redis:
-    image: redis:8.2.10-alpine3.22
+    image: ${COVEMEET_REDIS_IMAGE:-covemeet-redis:8.2.13-alpine3.22}
+    build:
+      context: ..
+      dockerfile: infra/redis.Dockerfile
     command:
       [
         "redis-server",
@@ -138,7 +144,7 @@ services:
     stop_grace_period: 45s
     restart: unless-stopped
   egress:
-    image: meeting-platform-egress:1.14.1-uid1000
+    image: meeting-platform-egress:1.15.0-uid1000
     build:
       context: ..
       dockerfile: infra/egress.Dockerfile
@@ -147,6 +153,7 @@ services:
         EGRESS_GID: 1000
     profiles: [egress]
     cap_add: [SYS_ADMIN]
+    stop_grace_period: 45s
     shm_size: 1gb
     environment:
       EGRESS_CONFIG_BODY: |

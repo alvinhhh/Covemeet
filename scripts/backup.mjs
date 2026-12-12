@@ -15,16 +15,18 @@ const ensure = (condition, message) => {
 
 export function parseArguments(args) {
   const [action, directory, ...rest] = args;
+  const resume = action === "restore" && rest.includes("--resume");
+  if (resume) rest.splice(rest.indexOf("--resume"), 1);
   ensure(
     ["backup", "restore"].includes(action) && directory && path.isAbsolute(directory),
-    "Usage: node scripts/backup.mjs backup|restore /absolute/directory [--project name]",
+    "Usage: node scripts/backup.mjs backup|restore /absolute/directory [--project name] [--resume]",
   );
   ensure(
     rest.length === 0 ||
       (rest.length === 2 && rest[0] === "--project" && /^[a-z0-9][a-z0-9_-]*$/.test(rest[1])),
     "Invalid project argument",
   );
-  return { action, directory, project: rest[1] };
+  return { action, directory, project: rest[1], ...(resume ? { resume } : {}) };
 }
 
 export async function runDocker(args, options = {}) {
@@ -88,6 +90,8 @@ export async function validateArchive(file) {
 const archiveCode = await readFile(new URL("./recording-archive.mjs", import.meta.url), "utf8");
 const exportFiles = archiveCode + '\npackRecordings("/recordings/encrypted", 1);';
 const importFiles = archiveCode + '\nunpackRecordings(0, "/recordings/encrypted");';
+const compareFiles = archiveCode + '\nunpackRecordings(0, "/recordings/encrypted", "compare");';
+const resumeFiles = archiveCode + '\nunpackRecordings(0, "/recordings/encrypted", "resume");';
 const emptyDatabase = `SELECT CASE WHEN
   EXISTS(SELECT FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('public','information_schema')) OR
   EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema') OR
@@ -96,10 +100,11 @@ const emptyDatabase = `SELECT CASE WHEN
   THEN 'nonempty' ELSE 'empty' END`;
 
 export async function executeBackup(
-  { action, directory, project },
+  { action, directory, project, resume = false },
   { run = runDocker, repoRoot = repository } = {},
 ) {
   ensure(["backup", "restore"].includes(action), "Invalid action");
+  ensure(typeof resume === "boolean" && (!resume || action === "restore"), "Only restores can be resumed");
   ensure(path.isAbsolute(directory), "Backup directory must be absolute");
   ensure(project === undefined || /^[a-z0-9][a-z0-9_-]*$/.test(project), "Invalid project argument");
   const root = await realpath(repoRoot);
@@ -161,6 +166,13 @@ export async function executeBackup(
     await validateArchive(path.join(canonical, "recordings.tar"));
   }
   await cold();
+  if (action === "restore") {
+    // A checksum confirms the saved bytes, not that they are a usable dump.
+    // Reject an invalid dump before creating or extracting into a target volume.
+    await command(["exec", "-T", "postgres", "pg_restore", "--list"], {
+      inputFile: path.join(canonical, "database.dump"),
+    });
+  }
   // Resolve the prebuilt app image without writing interpolated configuration.
   const config = JSON.parse(await command(["config", "--format", "json"]));
   if (config.services?.app?.environment?.RECORDING_STORAGE === "s3")
@@ -232,7 +244,7 @@ export async function executeBackup(
         "type=volume,src=" +
           name +
           ",dst=/recordings/encrypted" +
-          (action === "backup" ? ",readonly" : ""),
+          (action === "backup" || options?.readOnly ? ",readonly" : ""),
         "--entrypoint",
         entrypoint,
         image,
@@ -289,16 +301,19 @@ export async function executeBackup(
       emptyDatabase,
     ]);
     ensure(database.trim() === "empty", "Restore requires an empty target database");
-    const files = await volume("node", [
-      "-e",
-      "console.log(require('node:fs').readdirSync('/recordings/encrypted').length)",
-    ]);
-    ensure(files.trim() === "0", "Restore requires an empty ciphertext volume");
-    await volume(
-      "node",
-      ["--input-type=module", "-e", importFiles],
-      { inputFile: path.join(canonical, "recordings.tar") },
-    );
+    const inputFile = path.join(canonical, "recordings.tar");
+    if (resume) {
+      await volume("node", ["--input-type=module", "-e", compareFiles], { inputFile, readOnly: true });
+    } else {
+      const files = await volume("node", [
+        "-e",
+        "console.log(require('node:fs').readdirSync('/recordings/encrypted').length)",
+      ], { readOnly: true });
+      ensure(files.trim() === "0", "Restore requires an empty ciphertext volume");
+    }
+    await cold();
+    await volume("node", ["--input-type=module", "-e", resume ? resumeFiles : importFiles], { inputFile });
+    await cold();
     await command(
       [
         "exec",

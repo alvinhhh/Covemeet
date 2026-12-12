@@ -83,6 +83,11 @@ function openssl(directory, ...args) {
 async function createCertificates(root) {
   const runtime = join(root, "runtime");
   const directory = join(runtime, "postgres-tls");
+  const existingRuntime = await lstat(runtime).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (existingRuntime && !existingRuntime.isDirectory())
+    throw new Error("runtime must be a directory, not a link.");
   await mkdir(runtime, { recursive: true, mode: 0o700 });
   const existing = await lstat(directory).catch((err) => {
     if (err.code !== "ENOENT") throw err;

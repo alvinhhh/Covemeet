@@ -37,7 +37,7 @@ Pull the pinned fixture dependencies, build the current source and use its exact
 
 ```sh
 npm run build
-docker pull postgres:17.11-alpine3.23
+docker pull postgres:17.12-alpine3.24
 docker build -f infra/livekit.Dockerfile -t covemeet-livekit:local .
 docker build -t covemeet-core:generation-test .
 docker build --target media-generation-test -t covemeet-core:media-generation-test .
@@ -50,19 +50,27 @@ The test uses an internal Docker network with no published ports. The test peer 
 
 ## Production install and recovery
 
-Build the application and meeting server as above and cache the pinned PostgreSQL, Redis and Caddy images. Run `npm ci` at the repository root first. Use a local Docker daemon and OpenSSL 3. The test creates two disposable Compose projects. It publishes HTTPS on a random loopback port and uses a temporary test CA without modifying system trust.
+Build the application and meeting server as above, then build the patched production PostgreSQL, Redis and Caddy images below. Run `npm ci` at the repository root first. Use a local Docker daemon and OpenSSL 3. The test creates two disposable Compose projects. It publishes HTTPS on a random loopback port and uses a temporary test CA without modifying system trust.
 
 ```sh
-docker pull redis:8.2.10-alpine3.22
-docker pull caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
-COVEMEET_APP_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
-COVEMEET_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
-  node scripts/production-test.mjs
+docker build -f infra/postgres.Dockerfile -t covemeet-postgres:17.12-alpine3.24 .
+docker build -f infra/redis.Dockerfile -t covemeet-redis:8.2.13-alpine3.22 .
+docker build -f infra/caddy-local.Dockerfile -t covemeet-caddy:2.11.9 .
+export COVEMEET_APP_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')"
+export COVEMEET_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')"
+export COVEMEET_POSTGRES_IMAGE="$(docker image inspect covemeet-postgres:17.12-alpine3.24 --format '{{.Id}}')"
+export COVEMEET_REDIS_IMAGE="$(docker image inspect covemeet-redis:8.2.13-alpine3.22 --format '{{.Id}}')"
+export COVEMEET_CADDY_IMAGE="$(docker image inspect covemeet-caddy:2.11.9 --format '{{.Id}}')"
+node scripts/production-test.mjs
 ```
 
-The test stops and restarts PostgreSQL, LiveKit and Redis individually. It checks readiness and API process continuity, then backs up a schedule and an encrypted recording. After restoring into fresh volumes, it decrypts the entire recording and checks that raw video was excluded.
+The three sidecar overrides are optional; when supplied, each must be an immutable local `sha256:` image ID. The runner does not build or pull images. To test an upgrade on populated test volumes, set all three `COVEMEET_PREVIOUS_POSTGRES_IMAGE`, `COVEMEET_PREVIOUS_REDIS_IMAGE` and `COVEMEET_PREVIOUS_CADDY_IMAGE` to retained previous local image IDs, different from the current targets, and rerun the command. It checks that data, database roles, encrypted recordings and HTTPS certificates survive replacement on the same volumes.
+
+The test stops and restarts PostgreSQL, LiveKit and Redis individually. It checks readiness and API process continuity, then backs up a schedule and an encrypted recording. On fresh volumes it forces a database rollback after file extraction, checks that a regular restore refuses the existing files, and retries with `--resume`. It decrypts the entire recording and checks that raw video was excluded.
 
 The organizer starts the restored schedule. A guest must be denied media before admission, then receive a LiveKit join response over WSS after admission. The host kicks the guest and the test restarts the API. The old session and unexpired media grant must still be rejected. A fresh join must go through the lobby again. Both participants reconnect and the host ends the meeting. Only the test projects and their volumes are removed.
+
+This fixture restarts containers, not the host. Follow the [deployment reboot checks](../../docs/deployment.md#health-and-maintenance) on the installation host after planned OS or Docker maintenance.
 
 ## Guest rejoin browser regression
 
@@ -96,13 +104,16 @@ To use an already isolated, self-hosted test installation, set `BASE_URL` to its
 
 `scripts/browser-transport-test.mjs` is an optional local test of lobby admission, keyboard chat and unread notifications, video, a speaking indicator, whiteboard permissions, screen sharing, breakout assignment and return, reconnecting after a reload, and leaving. It runs two clean Chromium contexts against its own disposable self-hosted core, PostgreSQL and embedded TURN/UDP server. Both browsers must select actual relay candidates with connected DTLS and exchange increasing RTP bytes and decoded video frames. The report records decoded frames per second and cipher names. Repeat from separate networks with real devices before choosing a public deployment size.
 
-Install the validation dependencies above and provide a compatible Chromium executable or Playwright Chromium headless shell. Build/cache the core and hardened SFU from `infra/livekit.Dockerfile`, and cache PostgreSQL separately. All three image inputs must be immutable local IDs; the runner never builds or pulls:
+Install the validation dependencies above and provide a compatible Chromium executable or Playwright Chromium headless shell. Build the three images below from the repository root. The runner uses their local image IDs and never builds or pulls images.
 
 ```sh
+docker build -t covemeet-core:generation-test .
+docker build -f infra/livekit.Dockerfile -t covemeet-livekit:local .
+docker build -f infra/postgres.Dockerfile -t covemeet-postgres:17.12-alpine3.24 .
 BROWSER_EXECUTABLE=/absolute/path/to/compatible/chromium \
 BROWSER_TRANSPORT_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
 BROWSER_TRANSPORT_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
-BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect postgres:17.11-alpine3.23 --format '{{.Id}}')" \
+BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect covemeet-postgres:17.12-alpine3.24 --format '{{.Id}}')" \
   node scripts/browser-transport-test.mjs
 ```
 

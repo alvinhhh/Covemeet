@@ -27,6 +27,8 @@ Keep a copy of the [backup and restore instructions](docs/backups.md) with your 
 
 You'll need Node.js 22.12+, npm and Docker Compose.
 
+For an additional checkout, set the project name and image tag described below after setup and before running Docker commands.
+
 ```sh
 npm ci
 npm run setup
@@ -39,6 +41,17 @@ npm run dev
 Open [localhost:5173](http://localhost:5173), create a meeting and share the guest link and password. Join from another browser profile to try the lobby and host controls.
 
 The setup script generates `.env` and the local service configuration. Use `CREATION_KEY` from `.env` when creating meetings or editing branding. Test emails appear in [Mailpit](http://localhost:8025).
+
+The default development project is `meeting-platform-dev`. Before starting a second checkout, add a unique project name and LiveKit image tag to its generated `.env`:
+
+```dotenv
+COMPOSE_PROJECT_NAME=covemeet-dev-two
+COVEMEET_LIVEKIT_IMAGE=covemeet-livekit:dev-two
+```
+
+Keep each project's `.env` with its database volume. PostgreSQL sets its password only when the volume is first initialized; a new `.env` cannot reset an existing volume's password. A unique image tag also prevents development builds from replacing another installation's local LiveKit image.
+
+Project names do not change host ports. The quickstart uses 4100, 5173, 55432, 7880–7882, 1025 and 8025. Before switching, run `docker compose --profile mail stop` from the other development checkout and stop its dev process. Use a separate host or VM when these ports belong to another installation. Vite exits if 5173 is occupied, keeping the configured browser origin consistent.
 
 For a Docker setup with HTTPS and separate portal and meeting domains, follow the [local HTTPS guide](docs/local-https.md).
 

@@ -65,7 +65,7 @@ const postgres = await docker([
   "inspect",
   "--format",
   "{{.Id}}",
-  "postgres:17.11-alpine3.23",
+  "postgres:17.12-alpine3.24",
 ]);
 assert.match(postgres, /^sha256:[a-f0-9]{64}$/);
 const requestedPort = Number(process.env.BROWSER_REJOIN_PORT || 0);

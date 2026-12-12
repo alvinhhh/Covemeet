@@ -17,7 +17,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
       "impact_statement": "The exact libstdc++ aligned operator new uses posix_memalign with the original requested size; the affected rounding branch is absent.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -31,7 +31,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
       "impact_statement": "The pinned Asterisk and bundled PJProject sources are C; the reviewed 303 stable modules and support libraries have no GNU PBDS binary_heap_tag::erase_if instantiation, and the two build-metadata-bearing C objects cannot instantiate that C++ template.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -45,7 +45,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The configured Asterisk service starts its executable directly as UID 10001 with all capabilities dropped; it does not invoke the affected mount helper.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -59,7 +59,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The configured Asterisk service does not invoke nsenter --join-cgroup or enter attacker-controlled namespaces.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -73,7 +73,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The configured Asterisk service does not invoke the affected X-mount.subdir detached-tree path or provide an authorized fstab entry.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -87,7 +87,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The configured Asterisk service does not invoke privileged SUID bind-mount owner/group/mode hooks.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -101,7 +101,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The inspected Asterisk native closure does not import affected libacl pathname APIs; the service runs as UID 10001.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -115,7 +115,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The configured Asterisk service does not execute recursive getfacl, setfacl, or chacl operations.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -129,7 +129,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The configured Asterisk service starts directly and does not invoke infocmp or parse terminal descriptions.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -143,7 +143,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "Asterisk does not run Perl Pod::Text or process attacker-supplied POD; the inspected perl-base file list lacks that module.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -157,7 +157,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "Asterisk does not run Perl Archive::Tar or parse attacker-supplied tar files; the inspected perl-base file list lacks that module.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. The Dockerfile pins the Asterisk source archive SHA-256 3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94. The CI gate verifies launch configuration, exact support/runtime libraries and package inventory, 303 stable module hashes, all 304 module names, and affected native imports/dependencies in the build-metadata-bearing executable and func_version.so. It covers only the configured Asterisk service."
     },
     {
       "vulnerability": {
@@ -171,7 +171,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The configured Asterisk service uses a plain astdb key/value table and a Stasis-only inbound dialplan. The reviewed SQLite drivers and read-only operator configuration do not create FTS5 detail=none tables or expose caller-controlled prefix MATCH queries. Reassess if custom SQL, database configuration or module loading changes.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
     },
     {
       "vulnerability": {
@@ -185,7 +185,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The configured Asterisk astdb is initialized in a private tmpfs and does not import caller-supplied SQLite databases or use FTS5 secure-delete. Operator replacement of databases is outside this configured-service assessment. Reassess if database import, persistence initialization, custom SQL or FTS5 processing changes.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
     },
     {
       "vulnerability": {
@@ -199,7 +199,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The pinned Asterisk SQLite code uses ordinary open, prepare, bind, step and exec operations, not SQLite session changeset application. The configured service exposes no caller-supplied changeset path. Reassess if custom SQL, native SQLite callers or module loading changes.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
     },
     {
       "vulnerability": {
@@ -213,7 +213,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The Asterisk service does not accept a LANG or catalog search path from callers. The inspected service executables do not import catopen. The launch check rejects image locale overrides.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
     },
     {
       "vulnerability": {
@@ -227,7 +227,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The image has only the C.utf8 locale directory and no locale archive. The Asterisk service does not select CP1255 or CP1258. The affected multibyte conversion does not run with these encodings.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
     },
     {
       "vulnerability": {
@@ -241,7 +241,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The Asterisk service never launches Perl or parses CPAN metadata. The reviewed filesystem has no CPAN::Meta::YAML module.",
-      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest 0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
+      "status_notes": "Reviewed Linux/amd64 Asterisk source and build recipe digest ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6. Applies only to this configured service after the CI gate verifies the reviewed source, launch configuration and exact runtime boundaries. The vulnerable package is present; arbitrary operator workloads and changed configuration are outside this assessment."
     }
   ]
 }

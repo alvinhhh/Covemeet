@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
-import { cp, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, link, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -165,4 +165,65 @@ test("single-site setup and externally provided TURN certificate/key validation"
     configureProduction(root, { ...turn, TURN_KEY_FILE: path("postgres-tls", "server.key") }),
     /hostname/,
   );
+});
+
+test("bootstrap refuses a linked generated configuration without overwriting deployment secrets", async (t) => {
+  const { init, root, path } = await fixture(t);
+  init("--site", options.site, "--media-ip", options["media-ip"]);
+  const secrets = await readFile(join(root, ".env"));
+  const configuration = path("livekit.production.yaml");
+  await rm(configuration);
+  await symlink(join(root, ".env"), configuration);
+  assert.throws(() => init(), /regular file, not a link/);
+  assert.deepEqual(await readFile(join(root, ".env")), secrets);
+});
+
+test("bootstrap rejects linked environment files without changing their targets or permissions", async (t) => {
+  const { init, root } = await fixture(t);
+  init("--site", options.site, "--media-ip", options["media-ip"]);
+  const environment = join(root, ".env"), target = join(root, "external.env");
+  await rename(environment, target);
+  await chmod(target, 0o644);
+  const before = await readFile(target);
+  for (const createLink of [symlink, link]) {
+    await createLink(target, environment);
+    assert.throws(() => init(), /without symbolic or hard links/);
+    assert.equal((await stat(target)).mode & 0o777, 0o644);
+    assert.deepEqual(await readFile(target), before);
+    await rm(environment);
+  }
+});
+
+test("bootstrap and certificate setup reject a linked runtime without changing its target", async (t) => {
+  const { init, root, env, path } = await fixture(t);
+  init("--site", options.site, "--media-ip", options["media-ip"]);
+  const runtime = join(root, "runtime"), target = join(root, "external-runtime");
+  await rename(runtime, target);
+  await chmod(target, 0o755);
+  await symlink(target, runtime);
+  const configuration = await readFile(path("livekit.production.yaml"));
+  assert.throws(() => init(), /runtime must be a directory, not a link/);
+  await assert.rejects(configureProduction(root, await env()), /runtime must be a directory, not a link/);
+  assert.equal((await stat(target)).mode & 0o777, 0o755);
+  assert.deepEqual(await readFile(path("livekit.production.yaml")), configuration);
+});
+
+test("a failed configuration write preserves the previous complete file", async (t) => {
+  const { init, root, path } = await fixture(t);
+  init("--site", options.site, "--media-ip", options["media-ip"]);
+  const configuration = path("livekit.production.yaml");
+  const before = await readFile(configuration);
+  // A zero file-size limit rejects the replacement write after it is opened.
+  assert.throws(() => execFileSync(
+    "/bin/sh",
+    ["-c", 'ulimit -f 0; exec "$1" scripts/bootstrap.mjs --production', "sh", process.execPath],
+    { cwd: root, stdio: "pipe" },
+  ), (error) => {
+    assert.match(error.stdout.toString(), /PostgreSQL TLS certificate expires/);
+    return true;
+  });
+  assert.deepEqual(await readFile(configuration), before);
+  assert.equal((await stat(configuration)).mode & 0o777, 0o600);
+  init();
+  assert.deepEqual(await readFile(configuration), before);
 });

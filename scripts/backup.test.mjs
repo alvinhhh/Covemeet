@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile, symlink } from "node:fs/promises";
+import { link, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile, symlink } from "node:fs/promises";
 import os from "node:os";
 import { closeSync, openSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -92,9 +92,14 @@ test("backup CLI requires an absolute directory and a plain Compose project name
     ["backup", "relative"],
     ["restore", "/backup", "--project", "-bad"],
     ["backup", "/backup", "--env-file", "other.env"],
+    ["backup", "/backup", "--resume"],
+    ["restore", "/backup", "--resume", "--resume"],
   ]) {
     assert.throws(() => parseArguments(args));
   }
+  assert.deepEqual(parseArguments(["restore", "/backup", "--resume", "--project", "recovery"]), {
+    action: "restore", directory: "/backup", project: "recovery", resume: true,
+  });
 });
 
 test("cold backup exports only the database and ciphertext with private permissions and checksums", async (t) => {
@@ -156,12 +161,33 @@ test("restore accepts an empty recording volume and restores the database in one
   const extraction = f.calls.find(({ options }) => options.inputFile?.endsWith("recordings.tar"));
   assert.ok(extraction.args.includes("node") && extraction.args.includes("--input-type=module"));
   assert.ok(extraction.args.at(-1).includes('unpackRecordings(0, "/recordings/encrypted")'));
-  const restore = f.calls.find(({ args }) => args.includes("pg_restore"));
+  const restore = f.calls.find(({ args }) => args.includes("pg_restore") && args.includes("-d"));
   assert.ok(restore.args.includes("--single-transaction") && restore.args.includes("--exit-on-error"));
   assert.ok(restore.args.includes("--no-owner") && restore.args.includes("--no-acl"));
   assert.ok(f.calls.indexOf(extraction) < f.calls.indexOf(restore));
   assert.ok(f.calls.every(({ args }) => args[0] !== "compose" || args.includes("isolated-target")));
   assert.ok(!f.calls.some(({ args }) => args.includes("up") || args.includes("--service-ports")));
+});
+
+test("restore rejects an invalid database dump before creating or writing target storage", async (t) => {
+  const f = await fixture(t);
+  // The checksum-valid bytes could be an incomplete export from another tool.
+  await f.backup();
+  f.calls.length = 0;
+  const run = async (args, options) => {
+    if (args.includes("pg_restore") && args.includes("--list")) {
+      f.calls.push({ args, options });
+      throw new Error("invalid dump header");
+    }
+    return f.run(args, options);
+  };
+  await assert.rejects(
+    executeBackup({ action: "restore", directory: f.directory }, { run, repoRoot: f.repoRoot }),
+    /invalid dump header/,
+  );
+  assert.ok(f.calls.some(({ args }) => args.includes("pg_restore") && args.includes("--list")));
+  assert.ok(!f.calls.some(({ args }) => args[0] === "volume" || args[0] === "run" || args.includes("psql")));
+  assert.ok(!f.calls.some(({ args }) => args.includes("pg_restore") && args.includes("-d")));
 });
 
 test("recording archives reject ambiguous fields even with a matching checksum", async (t) => {
@@ -184,7 +210,7 @@ test("restore refuses a nonempty database before extracting files", async (t) =>
   await f.backup();
   f.calls.length = 0;
   await assert.rejects(f.restore(), /empty target database/);
-  assert.ok(!f.calls.some(({ args, options }) => options.inputFile?.endsWith("recordings.tar") || args.includes("pg_restore")));
+  assert.ok(!f.calls.some(({ args, options }) => options.inputFile?.endsWith("recordings.tar") || (args.includes("pg_restore") && args.includes("-d"))));
 });
 
 test("restore refuses a nonempty ciphertext volume without writing the database", async (t) => {
@@ -192,7 +218,40 @@ test("restore refuses a nonempty ciphertext volume without writing the database"
   await f.backup();
   f.calls.length = 0;
   await assert.rejects(f.restore(), /empty ciphertext volume/);
-  assert.ok(!f.calls.some(({ args, options }) => options.inputFile?.endsWith("recordings.tar") || args.includes("pg_restore")));
+  assert.ok(!f.calls.some(({ args, options }) => options.inputFile?.endsWith("recordings.tar") || (args.includes("pg_restore") && args.includes("-d"))));
+});
+
+test("resume checks a read-only volume before writing and still requires an empty database", async (t) => {
+  for (const database of ["empty", "nonempty"]) {
+    const f = await fixture(t, { files: "1", database });
+    await f.backup();
+    f.calls.length = 0;
+    const resume = (run) => executeBackup(
+      { action: "restore", directory: f.directory, resume: true },
+      { run, repoRoot: f.repoRoot },
+    );
+    if (database === "nonempty") {
+      await assert.rejects(resume(f.run), /empty target database/);
+      assert(!f.calls.some(({ args }) => args[0] === "run"));
+      continue;
+    }
+    await assert.rejects(resume(async (args, options) => {
+      if (args[0] === "run") {
+        assert(args.some((arg) => arg.endsWith("/encrypted,readonly")));
+        assert(args.at(-1).endsWith('unpackRecordings(0, "/recordings/encrypted", "compare");'));
+        throw new Error("mismatched volume");
+      }
+      return f.run(args, options);
+    }), /mismatched volume/);
+    assert(!f.calls.some(({ args }) => args.includes("--single-transaction")));
+    await resume(f.run);
+    const runs = f.calls.filter(({ args }) => args[0] === "run");
+    assert.equal(runs.length, 2);
+    assert(runs[0].args.some((arg) => arg.endsWith("/encrypted,readonly")));
+    assert(runs[1].args.some((arg) => arg.endsWith("/encrypted")));
+    assert(runs[1].args.at(-1).endsWith('unpackRecordings(0, "/recordings/encrypted", "resume");'));
+    assert(f.calls.some(({ args }) => args.includes("--single-transaction")));
+  }
 });
 
 test("restore detects corruption before invoking Docker", async (t) => {
@@ -311,6 +370,64 @@ function withDescriptor(file, mode, use) {
   const fd = openSync(file, mode, 0o600);
   try { return use(fd); } finally { closeSync(fd); }
 }
+
+test("restore resumes an interrupted write and can retry after a database rollback", async (t) => {
+  const { temporary } = await fixture(t);
+  const volume = path.join(temporary, "volume"), file = path.join(temporary, "recordings.tar");
+  await mkdir(volume);
+  const data = "0123456789abcdef".repeat(12500);
+  const contents = archive([
+    { name: "./first", content: "finished" },
+    { name: "./second", content: data },
+    { name: "./third", content: "not yet written" },
+  ]);
+  const unpack = (mode) => withDescriptor(file, "r", (fd) => unpackRecordings(fd, volume, mode));
+  await writeFile(file, contents.subarray(0, 70000));
+  assert.throws(() => unpack(), /Truncated/);
+  const partial = path.join(volume, "second");
+  assert.equal((await stat(partial)).size, 65536);
+  await writeFile(file, contents);
+  assert.throws(() => unpack(), /EEXIST/);
+  unpack("compare");
+  assert.equal((await stat(partial)).size, 65536);
+  assert.deepEqual((await readdir(volume)).sort(), ["first", "second"]);
+  const inode = (await stat(partial)).ino;
+  unpack("resume");
+  assert.equal((await stat(partial)).ino, inode);
+  assert.equal(await readFile(partial, "utf8"), data);
+  assert.equal(await readFile(path.join(volume, "third"), "utf8"), "not yet written");
+  const mtime = (await stat(partial)).mtimeMs;
+  unpack("compare");
+  unpack("resume");
+  assert.equal((await stat(partial)).mtimeMs, mtime);
+  assert.equal(await readFile(partial, "utf8"), data);
+});
+
+test("resume refuses unrelated, modified or linked files without touching the target", async (t) => {
+  const { temporary } = await fixture(t);
+  const volume = path.join(temporary, "volume"), file = path.join(temporary, "recordings.tar");
+  await mkdir(volume);
+  const external = path.join(temporary, "source"), dest = path.join(volume, "last");
+  await writeFile(external, "abc", { mode: 0o600 });
+  await writeFile(file, archive([{ name: "./first" }, { name: "./last", content: "abcdef" }]));
+  const check = () => withDescriptor(file, "r", (fd) => unpackRecordings(fd, volume, "compare"));
+  for (const [create, reason] of [
+    [() => symlink(external, dest), /regular files/],
+    [() => link(external, dest), /private/],
+    [() => writeFile(dest, "abd", { mode: 0o600 }), /differ/],
+    [() => writeFile(dest, "abcdefg", { mode: 0o600 }), /larger/],
+    [() => mkdir(dest), /regular files/],
+  ]) {
+    await create();
+    assert.throws(check, reason);
+    assert.deepEqual(await readdir(volume), ["last"]);
+    assert.equal(await readFile(external, "utf8"), "abc");
+    await rm(dest, { recursive: true });
+  }
+  await writeFile(path.join(volume, "unrelated"), "keep");
+  assert.throws(check, /absent from the backup/);
+  assert.deepEqual(await readdir(volume), ["unrelated"]);
+});
 
 test("flat recordings round trip across tar blocks and write buffers with private modes", async (t) => {
   const { temporary } = await fixture(t);

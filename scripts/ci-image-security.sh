@@ -24,7 +24,7 @@ core_runtime_ready() {
   local reference=$1 image=$2 container='' result=0 directory="$temporary/core-runtime"
   [[ "$reference" == covemeet-core:generation-test ]] || return 1
   [[ -z "$(git ls-files --others --exclude-standard -- .dockerignore Dockerfile package.json package-lock.json apps/api packages)" ]] || return 1
-  [[ "$(git ls-files -z -- .dockerignore Dockerfile package.json package-lock.json apps/api packages | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1)" == 31d7f668a6a0f576e3b5c1d515948c498ac7314343a5811579dbde98bd8ecee1 ]] || return 1
+  [[ "$(git ls-files -z -- .dockerignore Dockerfile package.json package-lock.json apps/api packages | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1)" == 2ad133ac7f34924647fac3be1373647a88d177efc34e30a6812e64e44418c5eb ]] || return 1
   [[ "$(docker image inspect --format '{{.Architecture}}|{{.Config.User}}|{{json .Config.Cmd}}|{{json .Config.Entrypoint}}' "$image")" == 'amd64|node|["node","apps/api/dist/index.js"]|null' ]] || return 1
   mkdir -p "$directory"
   container=$(docker create "$image") || return 1
@@ -66,7 +66,7 @@ phone_vex_ready() {
     sip)
       gate_equal reference covemeet-sip:local "$reference" "$diagnostics" || return 1
       set -- .dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml
-      expected_source=8a5675767088e8be53bb4d7e2186362f6347ef39a8b6e88f2fa4bbc246b708b9
+      expected_source=3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa
       expected_config='amd64||["/bin/sh","/usr/local/bin/covemeet-sip-entrypoint"]|null'
       files='08c03ac65838e1d34b826922ce543e89575667b63d7093e9a74ba456dfa3b43c /usr/bin/livekit-sip
 a90205500fbd60bed950af82c7d798853365898b863efd132fa6259bf1e14a86 /usr/local/bin/covemeet-sip-entrypoint
@@ -81,10 +81,10 @@ adb1a87b61096ea8d05137ae25302d349c6fcf0ad0feae2770f0b8173b2127ed /var/lib/dpkg/s
     asterisk)
       gate_equal reference covemeet-asterisk:local "$reference" "$diagnostics" || return 1
       set -- .dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml
-      expected_source=0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033
+      expected_source=ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6
       expected_config='amd64|10001:10001|["/usr/sbin/asterisk","-f","-n","-C","/etc/asterisk/asterisk.conf"]|null'
-      files='3fd6eb6dabc170527b79cfcf67b0097bc7beef8cd6f98f1866323750ae496520 /usr/lib/libasteriskssl.so.1
-6f6a1356880c1b3b8bcf18a47954e1ade48a1014fea60568f11d8db5fcac9aff /usr/lib/libasteriskpj.so.2
+      files='691341bf6ce7819a31dfb69c140787864c85297512b82c897852efb1902ce4f1 /usr/lib/libasteriskssl.so.1
+ff6aca23eb116acbec553bdb10d1dd2e0da7a3a0737a04da1d409ee19bcda135 /usr/lib/libasteriskpj.so.2
 c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde /usr/lib/x86_64-linux-gnu/libc.so.6
 972bb2a18b71140dab0240f8a1f68ab3fb1d56bcd4c4f824a91b70888faf5a00 /usr/lib/x86_64-linux-gnu/libstdc++.so.6
 6c13931760210e8b391b63a337dfe4071346c4ad6e3827694edb7b6989bb16dd /usr/lib/x86_64-linux-gnu/libz.so.1
@@ -94,7 +94,7 @@ c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde /usr/lib/x86_64
 77b71f662e3bab8316e2ceb26ed45ae92082125063b7eadc1d3af9d7d39ad5fc /var/lib/dpkg/status'
       # Upstream embeds the build date, host and kernel in asterisk and
       # func_version.so. The other 303 modules retain exact reviewed hashes.
-      modules=df3f803bc4f92b7128a1519d1021ceffbe52bf8211b937fb318fdda1d0cc690e
+      modules=c1a9709315cefaac8fed1deade32ab98dd11c3fc4938571108db5c4fe972027e
       ;;
     *) return 1 ;;
   esac

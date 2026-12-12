@@ -25,6 +25,16 @@ node scripts/backup.mjs restore /absolute/offline/covemeet-backup --project reco
 
 The build creates the project-specific `recovery-app` image without starting the application.
 
-Restore verifies both checksums and accepts only flat regular-file archive entries. It rejects links, traversal, duplicate names, and unexpected tar metadata. It checks both target stores before writing, then restores ciphertext and runs `pg_restore --single-transaction --exit-on-error --no-owner --no-acl` as the `meeting` role. This role must own the fresh database; it does not need superuser privileges.
+Restore verifies both checksums and accepts only flat regular-file archive entries. It rejects links, traversal, duplicate names, and unexpected tar metadata. It checks the dump with `pg_restore --list` before creating or writing the ciphertext volume, then checks both target stores before writing. It restores ciphertext and runs `pg_restore --single-transaction --exit-on-error --no-owner --no-acl` as the `meeting` role. This role must own the fresh database; it does not need superuser privileges. The dump preflight checks the archive structure; database compatibility and SQL errors can still fail during the transactional restore.
 
-If restore fails, keep applications stopped. Database writes are transactional, but ciphertext extraction and the database are separate operations. A partial ciphertext volume is retained for inspection; retry with another fresh project and empty volumes. The utility does not delete target data. After a successful restore, start the deployment and verify readiness, meeting state, and access to a known encrypted recording before directing traffic to it. Keep the original backup until that verification is complete.
+## Resume an interrupted restore
+
+Leave the application and recorder stopped. If a disk filled up or the database transaction failed, fix the cause and retry with the same backup and recovery project.
+
+```sh
+node scripts/backup.mjs restore /absolute/offline/covemeet-backup --project recovery --resume
+```
+
+The database must still be empty. Covemeet first mounts the ciphertext volume read-only and compares every existing file with the archive. It accepts complete files and exact prefixes left by an interrupted write. It refuses unrelated files, links, different contents or unsafe permissions. If the check passes, it appends missing bytes, creates missing files and retries the database transaction. Use a new recovery project if the files differ.
+
+If the database transaction already committed, check the recovered data before retrying. Start the deployment and verify readiness, meeting state and access to a known encrypted recording with the restored keys before directing traffic to it. Keep the original backup until that verification is complete.

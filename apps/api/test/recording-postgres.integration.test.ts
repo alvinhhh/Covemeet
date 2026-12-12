@@ -19,10 +19,13 @@ import { EgressInfo, EgressStatus } from "livekit-server-sdk";
 import {
   LocalKeyProvider,
   decryptRecordingToStream,
+  encryptRecording,
 } from "@meeting-platform/recording";
 import { loadConfig } from "../src/config.js";
 import { RecordingService, type RecorderClient } from "../src/recordings.js";
-import { PgStore, type Meeting } from "../src/store.js";
+import { PgStore, type Meeting, type Recording } from "../src/store.js";
+import { HttpError } from "../src/security.js";
+import { fixture, gateSecondFrameRead } from "./recording-fixture.js";
 
 // Only the disposable, loopback PostgreSQL fixture is permitted.
 const databaseUrl =
@@ -36,6 +39,65 @@ function fixtureUrl() {
   assert.equal(url.pathname, "/covemeet_phone_test");
   return databaseUrl!;
 }
+
+test(
+  "a self-hosted PostgreSQL download stops its next frame after another worker revokes it",
+  { skip: !databaseUrl, timeout: 15000 },
+  async (t) => {
+    const first = new PgStore(fixtureUrl());
+    const second = new PgStore(fixtureUrl());
+    const code = randomUUID();
+    t.after(async () => {
+      try {
+        await first.pool.query("DELETE FROM meetings WHERE code=$1", [code]);
+      } finally {
+        await Promise.all([first.close(), second.close()]);
+      }
+    });
+    await first.init();
+    const f = await fixture(t, "ready", 2 * 1024 * 1024 + 17, first, code);
+    assert.equal(f.config.edition, "self-hosted");
+    assert.equal((await second.get(code))!.hosted, undefined);
+    const revoker = new RecordingService(f.config, second, f.mail);
+    const { token, password } = await f.link();
+    const gate = gateSecondFrameRead(first, code);
+    t.after(() => {
+      gate.release();
+      gate.restore();
+    });
+    const stream = await f.service.download(
+      f.meeting,
+      f.recording,
+      token,
+      password,
+    );
+    t.after(() => {
+      stream.destroy();
+    });
+    const frames = stream[Symbol.asyncIterator]();
+    const firstFrame = await frames.next();
+    assert.equal(firstFrame.done, false);
+    assert.deepEqual(firstFrame.value, f.plaintext.subarray(0, 1024 * 1024));
+    const next = frames.next();
+    await Promise.race([
+      gate.entered,
+      next.then(() =>
+        assert.fail("Second plaintext frame escaped authorization"),
+      ),
+    ]);
+    try {
+      await revoker.revoke((await second.get(code))!, f.recording.id);
+      assert.equal(await revoker.findToken(token, code), null);
+    } finally {
+      gate.release();
+    }
+    await assert.rejects(
+      next,
+      (error: unknown) => error instanceof HttpError && error.status === 403,
+    );
+    assert.equal(stream.destroyed, true);
+  },
+);
 
 test(
   "PostgreSQL recording ownership releases after owner process death",

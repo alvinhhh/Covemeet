@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { SignalResponse } from "@livekit/protocol";
 import { WebSocket } from "ws";
-import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,12 +15,33 @@ import { parseEnv, promisify } from "node:util";
 const run = promisify(execFile);
 const app = process.env.COVEMEET_APP_IMAGE;
 const livekit = process.env.COVEMEET_LIVEKIT_IMAGE;
+const sidecars = {
+  postgres: process.env.COVEMEET_POSTGRES_IMAGE,
+  redis: process.env.COVEMEET_REDIS_IMAGE,
+  edge: process.env.COVEMEET_CADDY_IMAGE,
+};
+for (const image of Object.values(sidecars))
+  if (image !== undefined)
+    assert.match(image, /^sha256:[a-f0-9]{64}$/,
+      "Supply local image IDs for explicit PostgreSQL, Redis and Caddy overrides.");
 for (const image of [app, livekit])
   assert.match(
     image ?? "",
     /^sha256:[a-f0-9]{64}$/,
     "Supply local image IDs for COVEMEET_APP_IMAGE and COVEMEET_LIVEKIT_IMAGE.",
   );
+const previousSettings = {
+  postgres: "COVEMEET_PREVIOUS_POSTGRES_IMAGE",
+  redis: "COVEMEET_PREVIOUS_REDIS_IMAGE",
+  edge: "COVEMEET_PREVIOUS_CADDY_IMAGE",
+};
+const previous = Object.values(previousSettings).some((key) => process.env[key] !== undefined)
+  ? Object.fromEntries(Object.entries(previousSettings).map(([service, key]) => {
+      assert.match(process.env[key] ?? "", /^sha256:[a-f0-9]{64}$/,
+        "Supply all three COVEMEET_PREVIOUS_*_IMAGE values as local image IDs.");
+      return [service, process.env[key]];
+    }))
+  : null;
 const env = Object.fromEntries(
   ["PATH", "HOME", "TMPDIR", "LANG", "DOCKER_CONFIG"]
     .filter((k) => process.env[k])
@@ -77,6 +98,7 @@ const compose = (project, ...args) =>
     "infra/compose.edge.yaml",
     "-f",
     "infra/test.yaml",
+    ...(previous ? ["-f", "infra/upgrade.yaml"] : []),
     ...args,
   );
 const sql = (project, statement) =>
@@ -117,6 +139,10 @@ async function up(project, ...services) {
     assert.equal(config.name, project);
     assert.equal(config.services.app.image, app);
     assert.equal(config.services.livekit.image, livekit);
+    for (const [service, image] of Object.entries(sidecars))
+      if (image !== undefined)
+        assert.equal(config.services[service].image,
+          previous && project === primary ? previous[service] : image);
     assert.equal(config.services.app.environment.EDITION, "self-hosted");
     assert.equal(
       config.services.app.environment.TRUST_PROXY,
@@ -159,6 +185,69 @@ async function up(project, ...services) {
     );
     throw error;
   }
+}
+async function upgradeOverlay(images) {
+  const temporary = join(root, "infra/upgrade.next.yaml");
+  const contents = Object.keys(images).length
+    ? "services:\n" + Object.entries(images).map(([service, image]) =>
+        `  ${service}:\n    image: ${JSON.stringify(image)}\n`).join("")
+    : "services: {}\n";
+  await writeFile(temporary, contents, { mode: 0o600 });
+  await rename(temporary, join(root, "infra/upgrade.yaml"));
+}
+async function deploymentState(project) {
+  const images = {}, volumes = {};
+  const persistent = {
+    postgres: ["/var/lib/postgresql/data"],
+    app: ["/recordings/encrypted"],
+    edge: ["/data", "/config"],
+  };
+  for (const service of ["postgres", "redis", "app", "edge"]) {
+    const id = await compose(project, "ps", "-q", service);
+    const state = JSON.parse(await docker("inspect", "--format",
+      '{"image":{{json .Image}},"mounts":{{json .Mounts}}}', id));
+    images[service] = state.image;
+    for (const destination of persistent[service] ?? []) {
+      const mount = state.mounts.find((m) => m.Destination === destination);
+      assert.equal(mount?.Type, "volume");
+      assert.ok(mount.Name.startsWith(project + "_"));
+      volumes[service + destination] = mount.Name;
+    }
+  }
+  return { images, volumes };
+}
+const certificates = (project) => compose(project, "exec", "-T", "edge", "cat",
+  "/data/caddy/pki/authorities/local/root.crt",
+  ...[site, portal].map((origin) => {
+    const host = new URL(origin).hostname;
+    return `/data/caddy/certificates/local/${host}/${host}.crt`;
+  }));
+async function upgrade(project, targets, path, organizer) {
+  const before = await deploymentState(project), certs = await certificates(project);
+  for (const [service, image] of Object.entries(previous))
+    assert.equal(before.images[service], image);
+  await compose(project, "stop", "--timeout", "30", "edge", "app", "livekit", "redis", "postgres");
+  await upgradeOverlay(targets);
+  await up(project);
+  const after = await deploymentState(project);
+  assert.deepEqual(after.volumes, before.volumes);
+  assert.equal(after.images.app, app);
+  for (const [service, image] of Object.entries(targets))
+    assert.equal(after.images[service], image);
+  assert.equal(await certificates(project), certs);
+  const api = await client(project);
+  for (const origin of [site, portal]) {
+    assert.equal((await api("/api/ready", origin)).status, 200);
+    assert.equal((await api("/api/internal/phone/calls", origin)).status, 404);
+  }
+  assert.equal((await api(path)).data.schedule.title, "Recovery test");
+  const session = await api(path + "/organizer-session", portal, {
+    capability: organizer.hash.slice(1),
+  });
+  sessionCookie(session, "mp_schedule_" + session.data.schedule.id);
+  await record(project, "verify-upgrade");
+  check("previous images upgraded on the same volumes; authenticated data, role, recording and HTTPS preserved");
+  return api;
 }
 async function client(project) {
   const binding = await compose(project, "port", "edge", "443");
@@ -362,6 +451,10 @@ const recording = String.raw`
   const db = new pg.Client({ connectionString: process.env.DATABASE_URL, ssl: {
     ca: readFileSync(process.env.DATABASE_CA_FILE, 'utf8'), rejectUnauthorized: true } });
   await db.connect();
+  if (process.argv[1] === 'verify-upgrade') {
+    const { rows } = await db.query("SELECT current_user AS username, rolsuper, rolcanlogin, pg_get_userbyid(datdba) AS owner FROM pg_roles, pg_database WHERE rolname=current_user AND datname=current_database()");
+    assert.deepEqual(rows, [{ username: 'meeting', rolsuper: false, rolcanlogin: true, owner: 'meeting' }]);
+  }
   if (process.argv[1] === 'seed') {
     const raw = '/recordings/raw/recovery.mp4';
     await writeFile(raw, bytes, { mode: 0o600 });
@@ -375,7 +468,8 @@ const recording = String.raw`
       offset += part.length;
     }
     assert.equal(offset, bytes.length);
-    assert.throws(() => readFileSync('/recordings/raw/recovery.mp4'), { code: 'ENOENT' });
+    if (process.argv[1] === 'verify')
+      assert.throws(() => readFileSync('/recordings/raw/recovery.mp4'), { code: 'ENOENT' });
   }
   await db.end();
 `;
@@ -398,6 +492,9 @@ try {
     "infra/postgres-start.sh",
     "infra/postgres-init.sql",
     "infra/postgres.production.hba",
+    "infra/postgres.Dockerfile",
+    "infra/redis.Dockerfile",
+    "infra/caddy-local.Dockerfile",
   ])
     await cp(new URL("../" + file, import.meta.url), join(root, file));
   await node(
@@ -413,7 +510,9 @@ try {
   const values = parseEnv(await readFile(join(root, ".env"), "utf8"));
   await writeFile(
     join(root, ".env"),
-    "\nCOVEMEET_APP_IMAGE=" + app + "\nCOVEMEET_LIVEKIT_IMAGE=" + livekit + "\n",
+    "\nCOVEMEET_APP_IMAGE=" + app + "\nCOVEMEET_LIVEKIT_IMAGE=" + livekit + "\n" +
+      Object.entries(sidecars).filter(([, image]) => image !== undefined)
+        .map(([service, image]) => "COVEMEET_" + (service === "edge" ? "CADDY" : service.toUpperCase()) + "_IMAGE=" + image + "\n").join(""),
     { flag: "a" },
   );
   const caddy = join(root, "infra/Caddyfile.example");
@@ -438,10 +537,23 @@ try {
       "",
     ].join("\n"),
   );
+  let targets;
+  if (previous) {
+    await upgradeOverlay({});
+    const config = JSON.parse(await compose(primary, "config", "--format", "json"));
+    targets = {};
+    for (const service of Object.keys(previous)) {
+      const image = await docker("image", "inspect", "--format", "{{.Id}}", config.services[service].image);
+      assert.match(image, /^sha256:[a-f0-9]{64}$/);
+      assert.notEqual(image, previous[service], service + " upgrade requires distinct previous and target images");
+      targets[service] = image;
+    }
+    await upgradeOverlay(previous);
+  }
   stage = "start production services";
   await up(primary);
   stage = "edge TLS initialization";
-  const api = await client(primary);
+  let api = await client(primary);
   stage = "edge HTTPS and database permissions";
   const ready = await api("/api/ready");
   assert.equal(ready.status, 200);
@@ -477,8 +589,12 @@ try {
   assert.equal(organizer.origin, portal);
   assert.equal(new URL(schedule.data.schedule.guestUrl).origin, site);
   await record(primary, "seed");
-  const transfer = (project, command) =>
-    node("scripts/backup.mjs", command, backup, "--project", project);
+  if (previous) {
+    stage = "upgrade populated production volumes";
+    api = await upgrade(primary, targets, path, organizer);
+  }
+  const transfer = (project, command, ...options) =>
+    node("scripts/backup.mjs", command, backup, "--project", project, ...options);
   await assert.rejects(transfer(primary, "backup"), /Stop app and egress/);
   check("stored a real schedule, encrypted a multi-chunk recording fixture, refused a live backup");
   const appId = await compose(primary, "ps", "-q", "app");
@@ -514,9 +630,18 @@ try {
   await assert.rejects(transfer(primary, "restore"), /empty target database/);
   await down(primary);
   check("validated cold backup and refused to overwrite a populated database");
-  stage = "restore fresh project";
+  stage = "restore after a database rollback";
   await up(recovered, "postgres");
-  await transfer(recovered, "restore");
+  const readOnly = (enabled) => compose(recovered, "exec", "-T", "postgres", "psql",
+    "-XAtq", "-U", "postgres", "-d", "meeting", "-v", "ON_ERROR_STOP=1", "-c",
+    "ALTER ROLE meeting " + (enabled ? "SET default_transaction_read_only = on" : "RESET default_transaction_read_only"));
+  await readOnly(true);
+  await assert.rejects(transfer(recovered, "restore"), /Docker command failed at pg_restore/);
+  await readOnly(false);
+  assert.equal(await sql(recovered, "SELECT count(*) FROM pg_tables WHERE schemaname='public'"), "0");
+  await assert.rejects(transfer(recovered, "restore"), /empty ciphertext volume/);
+  await transfer(recovered, "restore", "--resume");
+  check("failed database restore rolled back and a verified ciphertext retry succeeded");
   await up(recovered);
   const restored = await client(recovered);
   assert.equal((await restored(path)).data.schedule.title, "Recovery test");

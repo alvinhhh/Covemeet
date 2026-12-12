@@ -50,9 +50,9 @@ test("image scan retains every result, fails on findings/errors and verifies the
 test("reviewed source fingerprints match the declared file sets", () => {
   const repo = fileURLToPath(new URL("..", import.meta.url));
   for (const [files, expected] of [
-    [".dockerignore Dockerfile package.json package-lock.json apps/api packages", "31d7f668a6a0f576e3b5c1d515948c498ac7314343a5811579dbde98bd8ecee1"],
-    [".dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml", "8a5675767088e8be53bb4d7e2186362f6347ef39a8b6e88f2fa4bbc246b708b9"],
-    [".dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml", "0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033"],
+    [".dockerignore Dockerfile package.json package-lock.json apps/api packages", "2ad133ac7f34924647fac3be1373647a88d177efc34e30a6812e64e44418c5eb"],
+    [".dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml", "3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa"],
+    [".dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml", "ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6"],
   ]) {
     const digest = spawnSync("bash", ["-c",
       `git ls-files -z -- ${files} | xargs -0 sha256sum | sha256sum`],
@@ -111,8 +111,8 @@ if [ "$#" -gt 0 ]; then
       libssl.so.3) digest=3a1d053113aa86882196c6d649222261e2e12cb5bc279a434952124cc4fcff20;;
       libcrypto.so.3) digest=95b6c56e628dbd98abd9b4a3c1b1e9784352d9209a05d29eb31e11aeb20178ab;;
       libpcre2-8.so.0) digest=92e9b4167f9bbc237ca8f5526d82ee99ec9f8dbd0270ef1dd0ab24e2217f48e3;;
-      libasteriskssl.so.1) digest=3fd6eb6dabc170527b79cfcf67b0097bc7beef8cd6f98f1866323750ae496520;;
-      libasteriskpj.so.2) digest=6f6a1356880c1b3b8bcf18a47954e1ade48a1014fea60568f11d8db5fcac9aff;;
+      libasteriskssl.so.1) digest=691341bf6ce7819a31dfb69c140787864c85297512b82c897852efb1902ce4f1;;
+      libasteriskpj.so.2) digest=ff6aca23eb116acbec553bdb10d1dd2e0da7a3a0737a04da1d409ee19bcda135;;
       libxml2.so.16) digest=621fb67b4f6f9acc78c7777d1937ce6baf7104be4a7726b28321c5c6f6e05c3a;;
       libedit.so.2) digest=4cde661dc336a1a835e605532086c629f6279a312374c91795215b8489ad4bcf;;
       libncurses.so.6) digest=7f7c057d4a04af01365ebf056a59521499ab4454783c4f7b74bce9f53b80b471;;
@@ -130,7 +130,7 @@ fi
 contents=$(cat)
 case "$contents" in
   *'  ./mod1.so'*)
-    if [ "\${MODULE_DIGEST_MISMATCH:-0}" = 1 ]; then printf '%064d  -\\n' 0; else printf '%s  -\\n' 'df3f803bc4f92b7128a1519d1021ceffbe52bf8211b937fb318fdda1d0cc690e'; fi;;
+    if [ "\${MODULE_DIGEST_MISMATCH:-0}" = 1 ]; then printf '%064d  -\\n' 0; else printf '%s  -\\n' 'c1a9709315cefaac8fed1deade32ab98dd11c3fc4938571108db5c4fe972027e'; fi;;
   *'./mod1.so'*)
     if [ "\${MODULE_NAMES_MISMATCH:-0}" = 1 ]; then printf '%064d  -\\n' 0; else printf '%s  -\\n' '5a7d51791c588f57ffeb5199c1b7173a54c374f23cb45860d40ec6421cb4e347'; fi;;
   *'secret-fixture'*) printf '%064d  -\\n' 0;;
@@ -205,7 +205,7 @@ esac`,
   const env = {
     ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_GRYPE: path.join(bin, "grype"),
     SCAN_LOG: log,
-    SOURCE_DIGEST: "31d7f668a6a0f576e3b5c1d515948c498ac7314343a5811579dbde98bd8ecee1",
+    SOURCE_DIGEST: "2ad133ac7f34924647fac3be1373647a88d177efc34e30a6812e64e44418c5eb",
   };
   const run = (extra = {}, target = "core=covemeet-core:generation-test") => spawnSync("bash", [script, target],
     { cwd: root, env: { ...env, ...extra }, encoding: "utf8" });
@@ -231,8 +231,8 @@ esac`,
   assert.equal(JSON.parse(await readFile(path.join(root, "security-results/images/core.image.json"), "utf8")).vexApplied, false);
 
   for (const [name, digest] of [
-    ["sip", "8a5675767088e8be53bb4d7e2186362f6347ef39a8b6e88f2fa4bbc246b708b9"],
-    ["asterisk", "0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033"],
+    ["sip", "3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa"],
+    ["asterisk", "ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6"],
   ]) {
     const result = run({ KIND: name, SOURCE_DIGEST: digest }, `${name}=covemeet-${name}:local`);
     assert.equal(result.status, 0, result.stderr);
@@ -251,7 +251,7 @@ esac`,
   const diagnosticPath = path.join(root, "security-results/images/asterisk.vex-gate.tsv");
   const diagnosticRows = async () => new Map((await readFile(diagnosticPath, "utf8")).trim().split("\n").slice(1)
     .map(line => { const [name, expected, actual, passed] = line.split("\t"); return [name, { expected, actual, passed }]; }));
-  const asteriskEnv = { KIND: "asterisk", SOURCE_DIGEST: "0e51b3a38b728bc533e787b5c3a90090971b02c57a75de87853d15f315092033" };
+  const asteriskEnv = { KIND: "asterisk", SOURCE_DIGEST: "ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6" };
   assert.equal(run(asteriskEnv, "asterisk=covemeet-asterisk:local").status, 0);
   const validRows = await diagnosticRows();
   assert.equal(validRows.get("module-count").actual, "304");

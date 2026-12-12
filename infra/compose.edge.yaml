@@ -9,7 +9,10 @@ services:
     environment:
       TRUST_PROXY: ${EDGE_PREFIX:-172.30.254}.2
   edge:
-    image: caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
+    image: ${COVEMEET_CADDY_IMAGE:-covemeet-caddy:2.11.9}
+    build:
+      context: ..
+      dockerfile: infra/caddy-local.Dockerfile
     environment:
       CADDY_SITES: ${CADDY_SITES:?Run node scripts/bootstrap.mjs --production}
     volumes:

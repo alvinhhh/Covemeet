@@ -2,7 +2,7 @@
 name: covemeet-local-tls
 services:
   edge:
-    image: covemeet-caddy:2.11.7-local
+    image: covemeet-caddy:2.11.9
     build:
       context: ..
       dockerfile: infra/caddy-local.Dockerfile
@@ -82,7 +82,7 @@ services:
       retries: 20
     restart: unless-stopped
   postgres:
-    image: postgres:17.11-alpine3.23
+    image: postgres:17.12-alpine3.24
     environment:
       POSTGRES_USER: meeting
       POSTGRES_DB: meeting
@@ -90,13 +90,13 @@ services:
     volumes:
       - local-postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: [CMD-SHELL, pg_isready -U meeting -d meeting]
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U meeting -d meeting]
       interval: 5s
       timeout: 3s
       retries: 20
     restart: unless-stopped
   redis:
-    image: redis:8.2.10-alpine3.22
+    image: redis:8.2.13-alpine3.22
     command:
       [
         redis-server,

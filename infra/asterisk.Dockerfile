@@ -6,7 +6,10 @@ ARG LIBXML2_SHA256=98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138
 ARG ASTERISK_SHA256=3bd5ee040509a3d3cd9b1ba9520c18e6ec0a7e7981ca68c457dcd36ba3c54d94
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl patch pkg-config python3 \
     libssl-dev libsrtp2-dev zlib1g-dev xz-utils libsqlite3-dev libjansson-dev uuid-dev libedit-dev libncurses-dev \
-    espeak-ng sox && rm -rf /var/lib/apt/lists/*
+    espeak-ng sox \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl-dev)" ge '3.5.10-1~deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' zlib1g-dev)" ge '1:1.3.dfsg+really1.3.1-1+deb13u1' \
+    && rm -rf /var/lib/apt/lists/*
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
 WORKDIR /build/libxml2
 RUN curl --fail --location --retry 1 --max-time 180 "https://download.gnome.org/sources/libxml2/2.15/libxml2-${LIBXML2_VERSION}.tar.xz" -o libxml2.tar.xz \

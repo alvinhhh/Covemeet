@@ -2,14 +2,14 @@
 name: covemeet-phone-test
 services:
   phone-postgres:
-    image: postgres:17.11-alpine3.23
+    image: postgres:17.12-alpine3.24
     environment:
       POSTGRES_USER: phone
       POSTGRES_DB: covemeet_phone_test
       POSTGRES_PASSWORD: ${PHONE_TEST_DB_PASSWORD:?Use scripts/phone-test.mjs}
     tmpfs: [/var/lib/postgresql/data]
     healthcheck:
-      test: [CMD-SHELL, pg_isready -U phone -d covemeet_phone_test]
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U phone -d covemeet_phone_test]
       interval: 2s
       timeout: 2s
       retries: 30

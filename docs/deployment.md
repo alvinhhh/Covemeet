@@ -27,7 +27,7 @@ cd Covemeet
 node scripts/bootstrap.mjs --production --site https://meet.example.org --media-ip 203.0.113.12
 ```
 
-The script creates a private `.env`, a LiveKit configuration and a PostgreSQL certificate valid for two years. Keep an encrypted copy of `.env` separate from your backups. The `CREATION_KEY` lets operators create and recover meetings and change branding. Anyone with Docker administrator access can read the service credentials.
+The script creates a private `.env`, a LiveKit configuration and a PostgreSQL certificate valid for two years. Use regular files for `.env` and generated configuration, and real directories under `runtime`. Bootstrap rejects symbolic links in these paths and hard links for `.env` before changing their contents or permissions. Keep an encrypted copy of `.env` separate from your backups. The `CREATION_KEY` lets operators create and recover meetings and change branding. Anyone with Docker administrator access can read the service credentials.
 
 Use this shell function for the remaining commands. Include the same Compose files on every start, stop and upgrade.
 
@@ -36,8 +36,7 @@ covemeet_compose() {
   docker compose --env-file .env -f infra/compose.production.yaml -f infra/compose.edge.yaml "$@"
 }
 covemeet_compose config --quiet
-covemeet_compose pull postgres redis edge
-covemeet_compose build app livekit
+covemeet_compose build app livekit postgres redis edge
 covemeet_compose up -d --no-build --pull never --wait
 covemeet_compose ps
 curl --fail --show-error https://meet.example.org/api/ready
@@ -45,7 +44,7 @@ curl --fail --show-error https://meet.example.org/api/ready
 
 Allow time for Caddy to issue the first certificate. If HTTPS fails, check DNS, the firewall and `covemeet_compose logs --tail=50 edge`. Open the Control Panel and start a meeting with the creation key. Join from a different network, exchange camera video and audio, then test screen sharing and rejoining. A passing readiness check alone cannot verify client connectivity.
 
-To change settings, edit `.env`, run `node scripts/bootstrap.mjs --production` and recreate the affected containers after draining meetings. If you change domains, also update `CADDY_SITES` with the meeting origin first and the optional portal origin second, separated by a space inside double quotes. If the default ingress subnet conflicts with an existing network, set `EDGE_PREFIX` to an unused private prefix such as `172.29.240`. The app trusts only Caddy at the second address in that /29 subnet.
+To change settings, edit `.env`, run `node scripts/bootstrap.mjs --production` and recreate the affected containers after draining meetings. Bootstrap replaces the complete LiveKit file atomically; an existing file bind mount retains the previous file until its container is recreated. Use `covemeet_compose up -d --no-deps --force-recreate livekit` after rerendering LiveKit configuration. Run bootstrap on the host checkout; a generated file mounted directly into the bootstrap process cannot be replaced atomically. If you change domains, also update `CADDY_SITES` with the meeting origin first and the optional portal origin second, separated by a space inside double quotes. If the default ingress subnet conflicts with an existing network, set `EDGE_PREFIX` to an unused private prefix such as `172.29.240`. The app trusts only Caddy at the second address in that /29 subnet.
 
 ### Restricted networks
 
@@ -65,13 +64,17 @@ LiveKit advertises UDP on the [media node IP and TLS on the TURN hostname](https
 
 ### Existing reverse proxy
 
-Omit `infra/compose.edge.yaml` for a proxy already running on the same host. Route HTTPS and WebSocket upgrades to `127.0.0.1:4100`, including `/rtc`. Block `/api/internal/*`, replace incoming forwarding headers and set `TRUST_PROXY` to the exact source address the API sees. Incorrect proxy trust breaks IP limits and meeting bans. Keep capability URLs, cookies, passwords and request bodies out of logs. See the [Caddy configuration](../infra/Caddyfile.example).
+If you already run a proxy on this host, remove `-f infra/compose.edge.yaml` from the shell function and build with `covemeet_compose build app livekit postgres redis`. Use the same `up` command.
+
+Route HTTPS and WebSocket upgrades to `127.0.0.1:4100`, including `/rtc`. Block `/api/internal/*`, replace incoming forwarding headers and set `TRUST_PROXY` to the exact source address the API sees. Incorrect proxy trust breaks IP limits and meeting bans. Keep capability URLs, cookies, passwords and request bodies out of logs. See the [Caddy configuration](../infra/Caddyfile.example).
 
 ### Health and maintenance
 
 - `/api/health` reports API liveness. `/api/ready` returns 200 when the database and authenticated meeting service respond, or 503 with the unavailable dependency. Watch join failures, packet loss, resource use, recording spool space and backup age separately.
 - Fresh installations give the app a non-superuser database role. Initializers only run on an empty volume. Migrate older installations through a [backup and restore](backups.md) into a separate project. Verify the restored data and keep the original volumes until cutover succeeds.
 - Keep a rollback copy of the previous source, images, configuration and a matching data snapshot. Drain meetings, stop the API and recorder, back up, then rebuild and start. Never run `down -v` on persistent data you need to keep.
+- The first start after upgrading builds indexes for meeting cleanup and recording delivery. PostgreSQL blocks meeting writes during the build. For a large history, time this step on a restored copy before scheduling downtime.
+- Before a planned host reboot, drain meetings, finish recordings, stop the API and recorder, and take a backup. After Docker starts again, run `covemeet_compose up -d --no-build --pull never --wait` with the same enabled profiles (`--profile egress` for recording). Check `covemeet_compose ps` and `/api/ready`, then make a test call before reopening.
 - Check the database certificate expiry with `openssl x509 -in runtime/postgres-tls/server.crt -noout -enddate`. To renew the generated pair, stop the stack without removing volumes, move the old `runtime/postgres-tls` directory to private storage, rerun bootstrap with `--production`, then recreate the database and app. Verify readiness before reopening. For operator-issued certificates, set all three `POSTGRES_TLS_*` paths in `.env`. The leaf certificate needs a DNS name of `postgres` and the key must stay private.
 - Validate capacity on your hardware with your intended camera count, network mix and recording load. Start with a low participant limit and raise it after testing. The optional phone gateway has a [separate setup](phone-sip-design.md).
 
@@ -134,7 +137,7 @@ docker compose --profile mail --profile egress up -d
 
 After confirming Egress is healthy, set `RECORDING_ENABLED=true` in `.env` and restart the API. Enable recording for an isolated test meeting, verify the host email using the message in Mailpit, then start and stop a silent synthetic video recording. Generate a download link, obtain its separate password from Mailpit, and test successful download, an incorrect password, expiration, and revocation. Enabling the profile alone does not enable recording in the product.
 
-The worker writes `/recordings/raw/<id>.mp4`. The API commits encrypted metadata, removes the raw spool, and only then makes the recording available. Restart recovery completes pending cleanup without requiring a raw file that may already have been removed. The thin `infra/egress.Dockerfile` derives from the pinned official image and remaps Egress's account and home ownership to the host UID/GID produced by bootstrap. The production profile fixes both API and recorder to UID/GID 1000. This lets both access the same `0700` spool without opening it to other users. An encrypted development disk is required when testing this spool; use synthetic media. A raw spool file is plaintext until finalized. A crash can leave an unfinished file, so test cleanup and retention before using real recordings.
+The worker writes `/recordings/raw/<id>.mp4`. The API commits encrypted metadata, removes the raw spool, and only then makes the recording available. Restart recovery completes pending cleanup without requiring a raw file that may already have been removed. The `infra/egress.Dockerfile` builds the Egress 1.15.0 server with pinned room-composite templates and updated Go dependencies, then adds it to the official runtime with refreshed system packages and Chrome. It preserves LiveKit's GStreamer build and remaps Egress's account and home ownership to the host UID/GID produced by bootstrap. The production profile fixes both API and recorder to UID/GID 1000. This lets both access the same `0700` spool without opening it to other users. An encrypted development disk is required when testing this spool; use synthetic media. A raw spool file is plaintext until finalized. A crash can leave an unfinished file, so test cleanup and retention before using real recordings.
 
 If starting a recorder fails after the remote job starts, the API attempts to stop it before writing recovery state. A missing job ID is recovered by matching both room and exact output path against Egress. Failed stop/list/database operations remain pending for retry and block a second recording. If the remote job cannot be found, or multiple jobs match, an operator must investigate the Egress state and spool; the API does not silently declare the recording failed or expose uncertain output. Alert on prolonged `starting`, `stopping`, or `encrypting` states.
 
@@ -151,12 +154,15 @@ Build the application and meeting server from the same revision. Review dependen
 | Component  | Pin                     | Source                                                             |
 | ---------- | ----------------------- | ------------------------------------------------------------------ |
 | Node.js    | `24.24.0-alpine` | [Official image](https://hub.docker.com/_/node)                    |
-| PostgreSQL | `17.11-alpine3.23`      | [Official image](https://hub.docker.com/_/postgres)                |
-| Redis      | `8.2.10-alpine3.22`     | [Official image](https://hub.docker.com/_/redis)                   |
+| PostgreSQL | `covemeet-postgres:17.12-alpine3.24` | [Production build](../infra/postgres.Dockerfile) |
+| Redis      | `covemeet-redis:8.2.13-alpine3.22` | [Production build](../infra/redis.Dockerfile) |
+| Caddy      | `covemeet-caddy:2.11.9` | [Production and local HTTPS build](../infra/caddy-local.Dockerfile) |
 | LiveKit    | `v1.13.7`               | [Release](https://github.com/livekit/livekit/releases/tag/v1.13.7) |
-| Egress     | `v1.14.1`               | [Release](https://github.com/livekit/egress/releases/tag/v1.14.1)  |
+| Egress     | `v1.15.0`               | [Composite recording build](../infra/egress.Dockerfile) |
 | Mailpit    | `v1.31.4`               | [Release](https://github.com/axllent/mailpit/releases/tag/v1.31.4) |
 
 The core repository is public under Apache-2.0; the proprietary hosted repository remains private. Check dependency obligations for packaged releases: Redis 8 has a choice of licenses that must be reviewed for the distribution and hosting model. [Redis licensing](https://redis.io/legal/licenses/)
 
 The meeting-server image is built from `infra/livekit.Dockerfile`: LiveKit 1.13.7 rebuilt with Go 1.26.12, `golang.org/x/net` 0.65.0, Pion DTLS 3.1.16 and OpenTelemetry 1.48.0. Its static runtime includes certificate roots and timezone data without a shell or shared libraries. Build it with the other Compose services; the CI media and phone tests use the same recipe.
+
+Production builds PostgreSQL, Redis and Caddy from the repository recipes instead of pulling their upstream runtime images. The database and Redis recipes update BusyBox; Caddy is rebuilt with the pinned Go dependencies. Rebuild and scan all three when upgrading, and test the retained previous image IDs with the [production recovery fixture](../scripts/validation/README.md#production-install-and-recovery).

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,6 +54,9 @@ if (!production || initializing)
     console.log("Kept existing .env.");
   }
 
+const envStat = await lstat(envPath);
+if (!envStat.isFile() || envStat.nlink !== 1)
+  throw new Error("The .env must be a regular file without symbolic or hard links.");
 await chmod(envPath, 0o600);
 const env = parseEnv(await readFile(envPath, "utf8"));
 if (!production && env.NODE_ENV === "production")
@@ -81,14 +84,32 @@ for (const directory of [
   "runtime/recordings/raw",
   "runtime/recordings/encrypted",
 ]) {
-  await mkdir(resolve(root, directory), { recursive: true, mode: 0o700 });
-  await chmod(resolve(root, directory), 0o700);
+  const location = resolve(root, directory);
+  const existing = await lstat(location).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (existing && !existing.isDirectory())
+    throw new Error(directory + " must be a directory, not a link.");
+  await mkdir(location, { recursive: true, mode: 0o700 });
+  await chmod(location, 0o700);
 }
 const quote = JSON.stringify;
 const livekit = `# Generated from .env. Do not commit.\nport: 7880\nbind_addresses:\n  - 0.0.0.0\nrtc:\n  tcp_port: 7881\n  udp_port: 7882\n  use_external_ip: false\n  node_ip: ${quote(env.LIVEKIT_NODE_IP)}\n  advertise_internal_ip: ${!production}\n  enable_loopback_candidate: ${!production}\nredis:\n  address: redis:6379\n  password: ${quote(env.REDIS_PASSWORD)}\nkeys:\n  ${quote(env.LIVEKIT_API_KEY)}: ${quote(env.LIVEKIT_API_SECRET)}\nlogging:\n  level: warn\n`;
 const configPath = resolve(root, `runtime/livekit${production ? ".production" : ""}.yaml`);
-await writeFile(configPath, livekit + turn, { mode: 0o600 });
-await chmod(configPath, 0o600);
+const existingConfig = await lstat(configPath).catch((error) => {
+  if (error.code !== "ENOENT") throw error;
+});
+if (existingConfig && !existingConfig.isFile())
+  throw new Error("The generated LiveKit configuration must be a regular file, not a link.");
+// Keep the previous configuration intact until the complete replacement exists.
+const temporary = await mkdtemp(resolve(root, "runtime/.livekit-"));
+try {
+  const replacement = resolve(temporary, "livekit.yaml");
+  await writeFile(replacement, livekit + turn, { flag: "wx", mode: 0o600 });
+  await rename(replacement, configPath);
+} finally {
+  await rm(temporary, { recursive: true, force: true });
+}
 console.log(
   `Rendered ${production ? "production" : "local"} LiveKit configuration. No secrets were printed.`,
 );

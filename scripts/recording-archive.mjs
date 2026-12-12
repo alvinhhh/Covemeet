@@ -6,6 +6,8 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fsyncSync,
+  lstatSync,
   openSync,
   readdirSync,
   readSync,
@@ -148,7 +150,42 @@ export function packRecordings(directory, output) {
   writeAll(output, zeroBlock);
 }
 
-export function unpackRecordings(input, directory) {
+// A resumed restore may only append the missing suffix of an exact prefix.
+// Compare the whole volume first, then recheck each file as it is completed.
+function resumeFile(input, path, bytes, scratch, compareOnly) {
+  const before = lstatSync(path);
+  assert(before.isFile(), "Restore target must contain only regular files");
+  const access = compareOnly ? constants.O_RDONLY : constants.O_RDWR | constants.O_APPEND;
+  const fd = openSync(path, access | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const file = fstatSync(fd);
+    assert(
+      file.isFile() && file.ino === before.ino && file.dev === before.dev &&
+      file.nlink === 1 && file.uid === process.getuid() && (file.mode & 0o7777) === 0o600,
+      "Expected private recording files owned by the restore user with no other hard links",
+    );
+    assert(file.size <= bytes, "Recording is larger than the backup entry");
+    const stored = Buffer.alloc(scratch.length);
+    for (let left = file.size; left > 0; left -= scratch.length) {
+      const size = Math.min(left, scratch.length);
+      const expected = scratch.subarray(0, size), actual = stored.subarray(0, size);
+      readBlock(input, expected);
+      readBlock(fd, actual);
+      assert(actual.equals(expected), "Recording contents differ from the backup");
+    }
+    const current = fstatSync(fd);
+    assert(current.size === file.size && current.ctimeMs === file.ctimeMs,
+      "Recording changed during restore");
+    copy(input, compareOnly ? undefined : fd, bytes - file.size, scratch);
+    if (!compareOnly) fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function unpackRecordings(input, directory, mode = "extract") {
+  assert(["extract", "compare", "resume"].includes(mode), "Invalid restore mode");
+  const remaining = mode === "extract" ? undefined : new Set(readdirSync(directory));
   const seen = new Set();
   const header = Buffer.alloc(512),
     scratch = Buffer.alloc(64 * 1024);
@@ -163,21 +200,23 @@ export function unpackRecordings(input, directory) {
     assert(!seen.has(name), "Recordings archive contains duplicate names");
     seen.add(name);
     if (name === ".") continue;
-    // Exclusive creation prevents overwriting existing files or following links.
-    const fd = directory
-      ? openSync(join(directory, name), "wx", 0o600)
-      : undefined;
-    try {
-      copy(input, fd, bytes, scratch);
-      const pad = scratch.subarray(0, padding(bytes));
-      readBlock(input, pad);
-      assert(
-        pad.every((byte) => byte === 0),
-        "Invalid recordings archive padding",
-      );
-    } finally {
-      if (fd !== undefined) closeSync(fd);
+    if (remaining?.delete(name)) {
+      resumeFile(input, join(directory, name), bytes, scratch, mode === "compare");
+    } else if (directory && mode !== "compare") {
+      const fd = openSync(join(directory, name), "wx", 0o600);
+      try {
+        copy(input, fd, bytes, scratch);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } else {
+      copy(input, undefined, bytes, scratch);
     }
+    const pad = scratch.subarray(0, padding(bytes));
+    readBlock(input, pad);
+    assert(pad.every((byte) => byte === 0), "Invalid recordings archive padding");
   }
   assert(zeros >= 2, "Missing recordings archive terminator");
+  assert(!remaining?.size, "Restore target contains files absent from the backup");
 }

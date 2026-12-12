@@ -31,7 +31,7 @@ services:
     network_mode: none
 
   sip-postgres:
-    image: postgres:17.11-alpine3.23
+    image: postgres:17.12-alpine3.24
     environment:
       POSTGRES_USER: sip
       POSTGRES_DB: covemeet_sip_test
@@ -44,7 +44,7 @@ services:
       retries: 30
 
   sip-redis:
-    image: redis:8.2.10-alpine3.22
+    image: redis:8.2.13-alpine3.22
     command:
       [redis-server, --save, "", --appendonly, "no", --protected-mode, "no"]
     read_only: true

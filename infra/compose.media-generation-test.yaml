@@ -1,7 +1,7 @@
 # Disposable delayed-removal fixture. No host ports or existing installation data.
 services:
   media-postgres:
-    image: postgres:17.11-alpine3.23
+    image: postgres:17.12-alpine3.24
     environment:
       POSTGRES_USER: generation
       POSTGRES_DB: covemeet_media_generation_test
@@ -11,7 +11,7 @@ services:
     cpus: 0.5
     healthcheck:
       test:
-        [CMD-SHELL, pg_isready -U generation -d covemeet_media_generation_test]
+        [CMD-SHELL, pg_isready -h 127.0.0.1 -U generation -d covemeet_media_generation_test]
       interval: 2s
       timeout: 2s
       retries: 30

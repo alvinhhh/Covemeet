@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       mail_postgres:
-        image: postgres:17.11-alpine3.23
+        image: postgres:17.12-alpine3.24
         env:
           POSTGRES_USER: mail_test
           POSTGRES_PASSWORD: ci-only-mail-test-password
@@ -34,7 +34,7 @@ jobs:
         ports:
           - "127.0.0.1:5432:5432"
         options: >-
-          --health-cmd "pg_isready -U mail_test -d covemeet_mail_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U mail_test -d covemeet_mail_test"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
@@ -71,6 +71,8 @@ jobs:
           if-no-files-found: error
       - run: npm run check
       - run: npm test
+      - name: Graceful shutdown and stalled clients
+        run: node --test scripts/validation/shutdown.test.mjs
       - name: Meeting and webinar admission limits
         timeout-minutes: 5
         run: node --import tsx --test --test-concurrency=1 apps/api/test/capacity-admission.test.ts
@@ -82,9 +84,9 @@ jobs:
           MAIL_TEST_DATABASE_URL: postgres://mail_test:ci-only-mail-test-password@127.0.0.1:5432/covemeet_mail_test
       - name: Deployment, recording and capacity helpers
         run: |
-          node --test scripts/production.test.mjs scripts/backup.test.mjs scripts/local-start.test.mjs \
+          node --test scripts/production.test.mjs scripts/backup.test.mjs scripts/development.test.mjs scripts/local-start.test.mjs \
             scripts/local-network-test.test.mjs scripts/validation/browser-turn.test.mjs \
-            scripts/ci-image-security.test.mjs scripts/recording-test.test.mjs \
+            scripts/ci-image-security.test.mjs scripts/recording-test.test.mjs scripts/storage-test.test.mjs \
             scripts/validation/recording-audio.test.mjs scripts/validation/capacity/*.test.mjs
           node scripts/validation/verify-webinar-recording.mjs --self-check
       - run: npm run build
@@ -94,7 +96,7 @@ jobs:
         id: media-generation
         timeout-minutes: 10
         run: |
-          docker pull postgres:17.11-alpine3.23
+          docker pull postgres:17.12-alpine3.24
           docker build -f infra/livekit.Dockerfile -t covemeet-livekit:local .
           docker build -t covemeet-core:generation-test .
           docker build --target media-generation-test -t covemeet-core:media-generation-test .
@@ -108,11 +110,15 @@ jobs:
           name: media-generation-validation
           path: test-results/media-generation/*.json
           if-no-files-found: ignore
+      - name: Build production database, cache and HTTPS images
+        timeout-minutes: 12
+        run: |
+          docker build -f infra/postgres.Dockerfile -t covemeet-postgres:17.12-alpine3.24 .
+          docker build -f infra/redis.Dockerfile -t covemeet-redis:8.2.13-alpine3.22 .
+          docker build -f infra/caddy-local.Dockerfile -t covemeet-caddy:2.11.9 .
       - name: HTTPS, service outages and populated restore
         timeout-minutes: 7
         run: |
-          docker pull redis:8.2.10-alpine3.22
-          docker pull caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
           COVEMEET_APP_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
           COVEMEET_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
             node scripts/production-test.mjs
@@ -132,7 +138,7 @@ jobs:
           BROWSER_EXECUTABLE="$(command -v google-chrome || command -v chromium)" \
           BROWSER_TRANSPORT_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
           BROWSER_TRANSPORT_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
-          BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect postgres:17.11-alpine3.23 --format '{{.Id}}')" \
+          BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect covemeet-postgres:17.12-alpine3.24 --format '{{.Id}}')" \
             node scripts/browser-transport-test.mjs
       - name: Browser regression evidence
         if: always()
@@ -152,10 +158,12 @@ jobs:
           name: phone-validation
           path: test-results/phone/*.json
           if-no-files-found: ignore
-      - name: Production API and meeting server image vulnerabilities
+      - name: Production image vulnerabilities
         if: ${{ !cancelled() && steps.media-generation.outcome != 'skipped' }}
-        timeout-minutes: 8
-        run: bash scripts/ci-image-security.sh core=covemeet-core:generation-test livekit=covemeet-livekit:local
+        timeout-minutes: 12
+        run: |
+          bash scripts/ci-image-security.sh core=covemeet-core:generation-test livekit=covemeet-livekit:local \
+            postgres=covemeet-postgres:17.12-alpine3.24 redis=covemeet-redis:8.2.13-alpine3.22 caddy=covemeet-caddy:2.11.9
       - name: Core image security evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

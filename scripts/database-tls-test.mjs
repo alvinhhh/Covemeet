@@ -20,7 +20,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const run = promisify(execFile);
 const id = randomUUID();
 const label = "io.covemeet.database-tls-fixture";
-const image = "postgres:17.11-alpine3.23";
+const image = "postgres:17.12-alpine3.24";
 const password = randomBytes(24).toString("hex");
 process.umask(0o077);
 const fixture = await mkdtemp(resolve(tmpdir(), "covemeet-db-tls-"));

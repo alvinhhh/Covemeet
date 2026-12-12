@@ -114,7 +114,14 @@ async function main() {
       assert.equal(await docker(["image", "inspect", "--format", "{{.Id}}", image]), image);
     evidence.applicationSha256 = await verifyApplication(images.APP, images.RUNNER, dockerEnv);
     const capacity = JSON.parse(await docker(["info", "--format", '{"cpus":{{.NCPU}},"bytes":{{.MemTotal}}}']));
-    assert.ok(capacity.cpus >= 6 && capacity.bytes >= 6 * 1024 ** 3, "Use a Docker host with at least six CPUs and 6 GiB memory");
+    if (capacity.cpus < 6) {
+      assert.ok(
+        process.platform === "linux" && capacity.cpus >= 4 &&
+          capacity.bytes >= 12 * 1024 ** 3 && !(await docker(["ps", "-q"])),
+        "Smaller hosts require an idle Linux Docker engine, four CPUs and 12 GiB memory",
+      );
+    }
+    assert.ok(capacity.bytes >= 6 * 1024 ** 3, "Docker needs at least 6 GiB memory");
     evidence.capacity = capacity;
     if (webinar) await execute("ffmpeg", ["-version"]);
     evidence.project = `covemeet-recording-test-${randomBytes(6).toString("hex")}`;
@@ -125,6 +132,7 @@ async function main() {
     const secret = () => randomBytes(32).toString("hex");
     const values = {
       ...Object.fromEntries(Object.entries(images).map(([name, value]) => [`${name}_IMAGE`, value])),
+      EGRESS_CPUS: Math.min(capacity.cpus, 4.5),
       DIRECTORY: runtime, RESULTS: results, UID: process.getuid?.() ?? 1000, GID: process.getgid?.() ?? 1000,
       RECORDING: String(!webinar), WEBINAR: String(webinar), AUDIO: String(audio),
       DB_PASSWORD: secret(), REDIS_PASSWORD: secret(), SESSION_SECRET: secret(), CREATION_KEY: secret(),
@@ -163,6 +171,7 @@ async function main() {
     assert.equal(config.services.runner.image, images.RUNNER);
     assert.equal(config.services.runner.environment.VALIDATION_WEBINAR_AUDIO, String(audio));
     assert.equal(config.services.egress.environment.EGRESS_CONFIG_BODY, values.EGRESS_CONFIG);
+    assert.equal(Number(config.services.egress.cpus), values.EGRESS_CPUS);
     assert.equal(config.networks.default.internal, true);
     for (const spec of Object.values(config.services)) {
       assert.equal((spec.ports ?? []).length, 0, "Fixture must not publish host ports");
@@ -222,6 +231,7 @@ async function main() {
         assert.equal(markers.content?.positiveStageCheck, true);
         assert.equal(markers.content?.negativeBackstageCheck, true);
         evidence.audioContent = markers.content;
+        evidence.audioCoverage = markers.coverage;
       }
     }
     const downloaded = report.checks.find((check) => check.name === "encrypted recording downloads with emailed password; wrong password, revoked link and recording-off are denied");
