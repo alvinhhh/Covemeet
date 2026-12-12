@@ -74,7 +74,10 @@ npm run build
 
 - [Self-hosting and configuration](docs/deployment.md)
 - [Backup and restore](docs/backups.md)
+- [Release checks](docs/verification.md)
 - [Browser and media tests](scripts/validation/README.md)
+- [Meeting capacity](docs/capacity.md)
+- [Recording tests](docs/recording-test.md)
 - [Local HTTPS setup](docs/local-https.md)
 - [Recording storage and encryption keys](docs/recording-storage.md)
 - [Phone and SIP development](docs/phone-sip-design.md)

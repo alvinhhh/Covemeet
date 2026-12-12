@@ -1,0 +1,158 @@
+# Disposable synthetic-video recording test. Use scripts/recording-test.mjs.
+services:
+  postgres:
+    image: ${RECORDING_TEST_POSTGRES_IMAGE:?Supply an immutable local image ID}
+    environment:
+      POSTGRES_USER: fixture
+      POSTGRES_DB: recordings_fixture
+      POSTGRES_PASSWORD: ${RECORDING_TEST_DB_PASSWORD:?Use the guarded runner}
+    tmpfs: ["/var/lib/postgresql/data:rw,nosuid,noexec,size=128m"]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U fixture -d recordings_fixture]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  redis:
+    image: ${RECORDING_TEST_REDIS_IMAGE:?Supply an immutable local image ID}
+    command: [redis-server, --requirepass, "${RECORDING_TEST_REDIS_PASSWORD}", --save, "", --appendonly, "no"]
+    tmpfs: ["/data:rw,nosuid,noexec,size=16m"]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+  mailpit:
+    image: ${RECORDING_TEST_MAILPIT_IMAGE:?Supply an immutable local image ID}
+    environment:
+      MP_DATABASE: /tmp/mailpit.db
+      MP_MAX_MESSAGES: 20
+    tmpfs: ["/tmp:rw,nosuid,noexec,size=16m"]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+  livekit:
+    image: ${RECORDING_TEST_LIVEKIT_IMAGE:?Supply an immutable local image ID}
+    command: [--config, /etc/livekit.yaml]
+    volumes:
+      - ${RECORDING_TEST_DIRECTORY}/livekit.yaml:/etc/livekit.yaml:ro
+    read_only: true
+    tmpfs: ["/tmp:rw,nosuid,noexec,size=32m"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    depends_on: [redis]
+  api:
+    image: ${RECORDING_TEST_APP_IMAGE:?Supply an immutable local image ID}
+    environment: &application
+      NODE_ENV: development
+      EDITION: self-hosted
+      HOST: 0.0.0.0
+      PORT: 4100
+      SITE_ORIGIN: http://core:4100
+      STATIC_DIR: /app/apps/web/dist
+      DATABASE_URL: postgresql://fixture:${RECORDING_TEST_DB_PASSWORD}@postgres:5432/recordings_fixture
+      SESSION_SECRET: ${RECORDING_TEST_SESSION_SECRET}
+      CREATION_KEY: ${RECORDING_TEST_CREATION_KEY}
+      LIVEKIT_URL: http://livekit:7880
+      LIVEKIT_API_KEY: ${RECORDING_TEST_LIVEKIT_KEY}
+      LIVEKIT_API_SECRET: ${RECORDING_TEST_LIVEKIT_SECRET}
+      RECORDING_ENABLED: "true"
+      RECORDING_KEY_PROVIDER: local
+      RECORDING_STORAGE: local
+      RECORDING_KEK: ${RECORDING_TEST_KEK}
+      RECORDING_DIR: /recordings
+      EGRESS_FILE_ROOT: /recordings
+      RECORDING_MAX_BYTES: 67108864
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      SMTP_FROM: fixture@example.test
+    volumes: [raw:/recordings/raw, encrypted:/recordings/encrypted]
+    read_only: true
+    tmpfs: ["/tmp:rw,nosuid,noexec,size=32m,uid=1000,gid=1000"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 128
+    depends_on:
+      postgres: {condition: service_healthy}
+      livekit: {condition: service_started}
+      mailpit: {condition: service_started}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:4100/api/ready',{signal:AbortSignal.timeout(2000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  core:
+    image: ${RECORDING_TEST_CADDY_IMAGE:?Supply an immutable local image ID}
+    command: [caddy, run, --config, /etc/caddy/Caddyfile, --adapter, caddyfile]
+    volumes:
+      - ${RECORDING_TEST_DIRECTORY}/Caddyfile:/etc/caddy/Caddyfile:ro
+    read_only: true
+    tmpfs: ["/data:rw,nosuid,noexec,size=8m", "/config:rw,nosuid,noexec,size=8m", "/tmp:rw,nosuid,noexec,size=8m"]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 0.25
+    pids_limit: 64
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, wget, -q, -O, "-", http://127.0.0.1:4100/api/ready]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  egress:
+    image: ${RECORDING_TEST_EGRESS_IMAGE:?Supply an immutable local image ID}
+    environment:
+      EGRESS_CONFIG_BODY: ${RECORDING_TEST_EGRESS_CONFIG}
+    volumes: [raw:/recordings/raw]
+    shm_size: 1gb
+    cap_add: [SYS_ADMIN]
+    mem_limit: 4g
+    cpus: 4.5
+    pids_limit: 512
+    depends_on: [livekit, redis]
+  runner:
+    image: ${RECORDING_TEST_RUNNER_IMAGE:?Supply the native test image ID}
+    entrypoint: [node]
+    command: [/app/scripts/validation/media-controls.mjs]
+    user: "${RECORDING_TEST_UID}:${RECORDING_TEST_GID}"
+    environment:
+      <<: *application
+      VALIDATION_ENV_FILE: /fixture/validation.env
+      VALIDATION_RECORDING: "${RECORDING_TEST_RECORDING}"
+      VALIDATION_WEBINAR_RECORDING: "${RECORDING_TEST_WEBINAR}"
+      VALIDATION_WEBINAR_AUDIO: "${RECORDING_TEST_AUDIO}"
+      VALIDATION_API_URL: http://core:4100
+      VALIDATION_LIVEKIT_URL: http://livekit:7880
+      VALIDATION_MAILPIT_URL: http://mailpit:8025
+      VALIDATION_REPORT: /results/media-controls.json
+    volumes:
+      - ${RECORDING_TEST_DIRECTORY}/media-controls.mjs:/app/scripts/validation/media-controls.mjs:ro
+      - ${RECORDING_TEST_DIRECTORY}/recording-audio.mjs:/app/scripts/validation/recording-audio.mjs:ro
+      - ${RECORDING_TEST_DIRECTORY}/validation.env:/fixture/validation.env:ro
+      - ${RECORDING_TEST_RESULTS}:/results
+    read_only: true
+    tmpfs: ["/tmp:rw,nosuid,noexec,size=32m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 768m
+    cpus: 1
+    pids_limit: 256
+    depends_on:
+      core: {condition: service_healthy}
+      egress: {condition: service_started}
+volumes:
+  raw:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=512m,uid=1000,gid=1000,mode=0700"}
+  encrypted:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=128m,uid=1000,gid=1000,mode=0700"}
+networks:
+  default: {internal: true}

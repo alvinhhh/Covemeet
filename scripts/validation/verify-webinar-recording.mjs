@@ -5,9 +5,18 @@ import { constants } from "node:fs";
 import { lstat, open, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-// Decode every frame, without rendering or playing audio. The color thresholds
+// Decode every frame and optionally synthetic audio, without rendering or playback. The color thresholds
 // identify the two fixture publishers after video compression and grid scaling.
 const width = 160, height = 90, frameBytes = width * height * 3;
+// Check decoded coverage, including gaps hidden by MP4 track timestamps.
+// The service encodes 24 fps video and the decoder outputs 48 kHz mono PCM.
+function checkCoverage(frames, decodedSamples) {
+  const videoSeconds = frames / 24;
+  const audioSeconds = decodedSamples / 48000;
+  assert(Math.abs(videoSeconds - audioSeconds) <= 1,
+    `Recording duration mismatch (${videoSeconds.toFixed(2)}s video, ${audioSeconds.toFixed(2)}s audio)`);
+  return { videoSeconds, audioSeconds };
+}
 function scanFrames() {
   let pending = Buffer.alloc(0), frames = 0, stageFrames = 0, privateFrames = 0;
   return {
@@ -50,6 +59,9 @@ if (process.argv.includes("--self-check")) {
   assert.throws(() => leak.finish(1), /Backstage marker|Stage marker/);
   const partial = scanFrames(); partial.push(stage.subarray(1));
   assert.throws(() => partial.finish(1), /Partial decoded frame/);
+  assert.equal(checkCoverage(720, 48000 * 30).audioSeconds, 30);
+  assert.throws(() => checkCoverage(1078, 1077777), /duration mismatch/);
+  assert.throws(() => checkCoverage(720, 48000 * 34), /duration mismatch/);
   console.log("Webinar recording frame checks passed");
   process.exit(0);
 }
@@ -90,12 +102,35 @@ try {
     report.webinarRecording.cleanup.linkRevoked);
   assert(!interrupted, "Recording verification interrupted");
   // Open the already-verified descriptor again through /dev/fd; no URL or shell input.
+  const audioExpected = report.webinarRecording.audio?.enabled === true;
+  assert(process.env.VALIDATION_WEBINAR_AUDIO !== "true" || audioExpected, "Audio capture receipt missing");
+  let audioScan;
+  if (audioExpected) {
+    const audio = report.webinarRecording.audio;
+    const helper = await import("./recording-audio.mjs");
+    assert.deepEqual(audio.markers, helper.recordingAudioMarkers, "Synthetic marker receipt changed");
+    assert(audio.synthetic === true && audio.playback === false && audio.sourcesStopped === true,
+      "Synthetic audio capture cleanup incomplete");
+    assert(report.safety.generatedVideoOnly === false && report.safety.generatedAudioMarkers === true &&
+      report.safety.audioSources === 2 && report.safety.deviceAccess === false && report.safety.mediaPlayback === false,
+      "Synthetic audio safety receipt missing");
+    const progress = audio.sourceProgress;
+    assert(progress?.samples === 15 && progress.intervalMilliseconds === 2000, "Audio observation window missing");
+    for (const role of ["stage", "backstage"]) {
+      assert(progress.after[`${role}Bytes`] > progress.before[`${role}Bytes`] &&
+        progress.after[`${role}Samples`] - progress.before[`${role}Samples`] >= helper.recordingAudioMarkers.sampleRate * 20,
+        "Both synthetic audio sources must remain active during capture");
+    }
+    audioScan = helper.scanRecordingAudio();
+  }
   const scan = scanFrames();
+  const audioArgs = audioScan ? ["-map", "0:a", "-vn", "-sn", "-dn", "-ac", "1", "-ar", "48000",
+    "-c:a", "pcm_s16le", "-f", "s16le", "pipe:4"] : [];
   child = spawn("ffmpeg", ["-v", "error", "-nostdin", "-threads", "1",
     "-filter_threads", "1", "-protocol_whitelist", "file,pipe", "-i", "/dev/fd/3",
     "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", "scale=160:90",
-    "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
-    { stdio: ["ignore", "pipe", "ignore", input.fd] });
+    "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1", ...audioArgs],
+    { stdio: ["ignore", "pipe", "ignore", input.fd, ...(audioScan ? ["pipe"] : [])] });
   const finished = new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("close", (code) => code === 0 ? resolve() : reject(new Error("Recording decoder failed")));
@@ -105,14 +140,32 @@ try {
   const timer = setTimeout(() => child.kill("SIGKILL"), 90_000);
   try {
     let decodedBytes = 0;
-    for await (const chunk of child.stdout) {
-      decodedBytes += chunk.length;
-      assert(decodedBytes <= frameBytes * 24 * 120, "Unexpected recording duration");
-      scan.push(chunk);
-    }
+    await Promise.all([
+      (async () => { for await (const chunk of child.stdout) {
+        decodedBytes += chunk.length;
+        assert(decodedBytes <= frameBytes * 24 * 120, "Unexpected recording duration");
+        scan.push(chunk);
+      } })(),
+      ...(audioScan ? [(async () => { for await (const chunk of child.stdio[4]) audioScan.push(chunk); })()] : []),
+    ]);
     await finished;
     assert(!interrupted, "Recording verification interrupted");
     report.webinarRecording.content = scan.finish();
+    if (audioScan) {
+      try {
+        report.webinarRecording.audio.coverage = checkCoverage(
+          report.webinarRecording.content.frames, audioScan.diagnostics().decodedSamples,
+        );
+        report.webinarRecording.audio.content = audioScan.finish();
+      } finally {
+        report.webinarRecording.audio.decoded = audioScan.diagnostics();
+      }
+      const listener = report.webinarRecording.audio.audience;
+      assert(listener && !listener.failed && !listener.unexpected && listener.windows >= 200 &&
+        listener.stageMarkerWindows >= 0.8 * listener.windows && listener.backstageMarkerWindows === 0,
+        "Audience did not receive isolated stage audio");
+      report.webinarRecording.audio.contentVerification = "passed";
+    }
     report.webinarRecording.contentVerification = "passed";
   } finally { clearTimeout(timer); child.kill("SIGKILL"); await finished.catch(() => {}); }
 } catch (error) {
@@ -120,6 +173,7 @@ try {
   report.failure ??= { stage: "webinar recording content", message: failure };
   report.result = "failed";
   report.webinarRecording.contentVerification = "failed";
+  if (report.webinarRecording.audio?.enabled) report.webinarRecording.audio.contentVerification = "failed";
 } finally {
   await input?.close().catch(() => {});
   try {
@@ -140,4 +194,4 @@ try {
   await writeFile(reportPath, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
 }
 if (failure) { console.error(failure); process.exitCode = 1; }
-else console.log(`Recording passed: ${report.webinarRecording.content.frames} decoded frames; no backstage marker; plaintext removed`);
+else console.log(`Recording passed: ${report.webinarRecording.content.frames} decoded frames; no backstage marker; ${report.webinarRecording.audio?.enabled ? "synthetic audio isolated; " : ""}plaintext removed`);

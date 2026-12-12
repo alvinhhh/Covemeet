@@ -1,8 +1,8 @@
 # Media control validation
 
-This harness creates two disposable meetings and a webinar and checks the application against a real LiveKit server. It asserts SFU participant and track removal after moderation, then tries the previous token at the actual signaling gateway. It is a prerequisite check for load testing, not a 100-person or 1,000-viewer capacity result.
+This harness creates two disposable meetings and a webinar and checks the application against a real LiveKit server. It asserts SFU participant and track removal after moderation, then tries the previous token at the actual signaling gateway. For tests with larger groups, see [meeting capacity](../../docs/capacity.md). To run the recorder in isolation, see [recording tests](../../docs/recording-test.md).
 
-No browser, microphone, camera, audio source, speaker, or media playback is used. Published media consists only of generated 160×90 video frames. Microphone restrictions are verified in the signed grants and SFU permissions, and by disconnecting a current publisher. Actual audio-packet behavior remains a separate test.
+The default run publishes generated 160×90 video frames and checks microphone restrictions through the signed grants, SFU permissions and a publisher disconnect. The optional `--webinar --audio` recording test adds synthetic audio markers for the stage and backstage. Neither mode opens a camera, microphone or speaker.
 
 ## Coverage
 
@@ -46,11 +46,11 @@ MEDIA_GENERATION_IMAGE="$(docker image inspect covemeet-core:media-generation-te
   node scripts/media-generation-test.mjs --execute-reviewed-fixture
 ```
 
-The test uses an internal Docker network with no published ports. The fixture target adds the compiled phone gateway adapter to the runtime image. The test writes `test-results/media-generation/media-generation.json`. It does not restart the local installation. If teardown cannot be confirmed, `runtime/media-generation-test/owner.json` retains the exact project and image alongside its private configuration; recover that project before running again. Run this test separately from other media, phone or recording jobs on a laptop.
+The test uses an internal Docker network with no published ports. The test peer uses glibc for native WebRTC support. Before any media flows, the runner compares the API, web client, mail and recording builds and their lockfile across both images. The test writes `test-results/media-generation/media-generation.json`. It does not restart the local installation. If teardown cannot be confirmed, `runtime/media-generation-test/owner.json` retains the exact project and image alongside its private configuration; recover that project before running again. Run this test separately from other media, phone or recording jobs on a laptop.
 
 ## Production install and recovery
 
-Build the application and meeting server as above and cache the pinned PostgreSQL, Redis and Caddy images. Run on a local Docker daemon with OpenSSL 3. The test creates two disposable Compose projects. It publishes HTTPS on a random loopback port and uses a temporary test CA without modifying system trust.
+Build the application and meeting server as above and cache the pinned PostgreSQL, Redis and Caddy images. Run `npm ci` at the repository root first. Use a local Docker daemon and OpenSSL 3. The test creates two disposable Compose projects. It publishes HTTPS on a random loopback port and uses a temporary test CA without modifying system trust.
 
 ```sh
 docker pull redis:8.2.10-alpine3.22
@@ -60,11 +60,13 @@ COVEMEET_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '
   node scripts/production-test.mjs
 ```
 
-The test stops and restarts PostgreSQL, LiveKit and Redis individually. It checks readiness and API process continuity, then backs up a schedule and encrypted fixture. After restoring into fresh volumes, it verifies organizer access, decrypts the entire fixture and checks that raw video was excluded. Only the test projects and their volumes are removed.
+The test stops and restarts PostgreSQL, LiveKit and Redis individually. It checks readiness and API process continuity, then backs up a schedule and an encrypted recording. After restoring into fresh volumes, it decrypts the entire recording and checks that raw video was excluded.
+
+The organizer starts the restored schedule. A guest must be denied media before admission, then receive a LiveKit join response over WSS after admission. The host kicks the guest and the test restarts the API. The old session and unexpired media grant must still be rejected. A fresh join must go through the lobby again. Both participants reconnect and the host ends the meeting. Only the test projects and their volumes are removed.
 
 ## Guest rejoin browser regression
 
-`browser-rejoin.test.mjs` uses the built application and an installed Chromium or Chrome with its sandbox enabled. It checks voluntary leave and reentry, form stability across real polls and a stale response, locked-room refusal, waiting-room media denial, host readmission, and banned/ended states. Device and screen capture are blocked and counted; playback is disabled. It has a 90-second test limit and ends only its own meeting before closing its browser.
+`browser-rejoin.test.mjs` checks voluntary leave and reentry, form stability across real polls and a stale response, locked-room refusal, waiting-room media denial, host readmission, and banned and ended states. Device and screen capture are blocked and counted. Playback is disabled. It has a 90-second test limit and ends only its own meeting before closing the browser.
 
 Install the separate validation dependencies, then run the guarded fixture against images already built from the current source:
 
@@ -76,13 +78,23 @@ BROWSER_REJOIN_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --fo
   node scripts/browser-rejoin-test.mjs
 ```
 
+The default engine is Chromium with its sandbox enabled. To run the same tests in Firefox or WebKit, install the Playwright builds and omit `BROWSER_EXECUTABLE`. Run each command separately so a failure is visible.
+
+```sh
+node scripts/validation/node_modules/playwright-core/cli.js install firefox webkit
+export BROWSER_REJOIN_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')"
+export BROWSER_REJOIN_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')"
+BROWSER_ENGINE=firefox node scripts/browser-rejoin-test.mjs
+BROWSER_ENGINE=webkit node scripts/browser-rejoin-test.mjs
+```
+
 The guarded runner requires the pinned PostgreSQL image locally, creates a fresh project, binds the API only on an available loopback port, and verifies that its public origin matches that port. It never builds or pulls images. Results are under `test-results/browser-rejoin/`. An unconfirmed cleanup retains the exact project journal and private configuration under `runtime/browser-rejoin-*`; recover that project before another run. Run separately from other media or recording fixtures.
 
 To use an already isolated, self-hosted test installation, set `BASE_URL` to its bare loopback HTTP(S) origin, `BROWSER_EXECUTABLE` to the installed browser's absolute path, and `BROWSER_REJOIN_CREATION_KEY_FILE` to a private file containing that installation's creation key. Then run `node --test scripts/validation/browser-rejoin.test.mjs`. `BROWSER_REJOIN_CREATION_KEY` is an alternative private environment input. HTTPS must already be trusted by both Node and the browser; certificate bypasses are not used.
 
 ## Two-browser synthetic transport
 
-`scripts/browser-transport-test.mjs` is an optional local test of ordinary lobby admission, chat, video, a speaking indicator, document reload/reconnect and explicit leave. It runs two clean Chromium contexts against its own disposable self-hosted core, PostgreSQL and embedded TURN/UDP server. Both browsers must select actual relay candidates with connected DTLS and exchange increasing RTP bytes and decoded video frames. The report records measured decoded fps and cipher names; this is local transport evidence, not production, capacity or browser interoperability qualification.
+`scripts/browser-transport-test.mjs` is an optional local test of lobby admission, keyboard chat and unread notifications, video, a speaking indicator, whiteboard permissions, screen sharing, breakout assignment and return, reconnecting after a reload, and leaving. It runs two clean Chromium contexts against its own disposable self-hosted core, PostgreSQL and embedded TURN/UDP server. Both browsers must select actual relay candidates with connected DTLS and exchange increasing RTP bytes and decoded video frames. The report records decoded frames per second and cipher names. Repeat from separate networks with real devices before choosing a public deployment size.
 
 Install the validation dependencies above and provide a compatible Chromium executable or Playwright Chromium headless shell. Build/cache the core and hardened SFU from `infra/livekit.Dockerfile`, and cache PostgreSQL separately. All three image inputs must be immutable local IDs; the runner never builds or pulls:
 
@@ -96,7 +108,7 @@ BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect postgres:17.11-alpine3.
 
 The runner requires a local Docker socket. It publishes only two available `127.0.0.1` ports: the application TCP port and authenticated TURN/UDP port. Raw signaling, direct RTC, PostgreSQL and the bounded internal relay range remain unmapped. It uses fresh credentials, no existing installation or trust, and limits the three containers to 2 CPUs and 1.25 GiB total. Run separately from other media/recording jobs on a laptop.
 
-No physical device access is available. Camera requests return animated canvas tracks; microphone requests return an in-memory oscillator connected only to a media-stream destination. Chrome and every media element are muted, audio destination connections are blocked, and screen capture is rejected. Both video rendering and silent audio RTP are tested. Screenshots contain only generated fixture content, with password and read-only link inputs masked.
+The test replaces camera and screen capture with animated canvases, and microphone input with an in-memory oscillator. Chrome and every media element are muted. Audio destination connections are blocked. The guest must see the moving screen share, zoom in, return to Fit and see sharing stop. Screenshots contain only generated fixture content, with password and read-only link inputs masked.
 
 Each Docker startup, browser run and teardown is bounded (100, 240 and 65 seconds respectively). The browser closes its pages first and allows 35 seconds for browser closure, including Playwright's forced cleanup window. Unconfirmed browser, meeting or fixture cleanup fails the run. Sanitized diagnostics, media counters and screenshots go under `test-results/browser-transport/`. If Docker cleanup cannot be confirmed, the exact ownership journal and private recovery configuration remain under `runtime/browser-transport-*`; recover only that project before another run. A reload reconnects the admitted session and explicitly restarts video when needed; automatic camera restoration across a full document reload is not required.
 
@@ -145,8 +157,9 @@ this fixture does not change infrastructure. Use a fresh private host directory
 (mode 0700) for `/results`, a unique container name, 512 MiB memory and one CPU.
 The first ordinary meeting is not recorded. The webinar uses normal host email
 verification/opt-in, rejects recording backstage, then captures 30 seconds after
-Go live. Stage video is blue; private backstage video is red. No audio, physical
-devices or playback are used.
+Go live. Stage video is blue and private backstage video is red. Video-only is the default.
+For an audio mix check, run the [recording wrapper](../../docs/recording-test.md) with
+`--webinar --audio`. It mounts the audio helper and sets `VALIDATION_WEBINAR_AUDIO=true`.
 
 The fixture checks the actual Egress room/output, ongoing backstage RTP and stage
 reception every two seconds. It downloads one encrypted-ready recording through
@@ -159,7 +172,7 @@ node scripts/validation/verify-webinar-recording.mjs /absolute/private/results/m
 ```
 
 This verifies the exact downloaded hash, decodes every video frame with one CPU
-thread and no audio, requires the stage marker in at least 80% of frames, and
+thread, requires the stage marker in at least 80% of frames, and
 rejects any frame with a backstage marker covering 0.5% or more of its scaled
 160×90 pixels. It writes `passed` only after that check and plaintext removal.
 This is a bounded synthetic recording-content check; smaller/shorter leaks

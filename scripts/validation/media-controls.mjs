@@ -14,12 +14,13 @@ import {
 } from "livekit-server-sdk";
 import { WebSocket, WebSocketServer } from "ws";
 
-// This process never creates an audio source, accesses a device, or plays media.
+// Device access and playback are never used. Audio markers require the isolated recording opt-in.
 process.umask(0o077);
 process.env.RUST_LOG = "error";
 const {
   Room,
   RoomEvent,
+  AudioSource, AudioFrame, AudioStream, LocalAudioTrack,
   TrackKind,
   VideoStream,
   VideoSource,
@@ -35,6 +36,9 @@ const {
 const envPath = process.env.VALIDATION_ENV_FILE || ".env";
 const env = { ...parseEnv(await readFile(envPath, "utf8")), ...process.env };
 const webinarRecording = env.VALIDATION_WEBINAR_RECORDING === "true";
+const webinarAudio = env.VALIDATION_WEBINAR_AUDIO === "true";
+assert(!webinarAudio || webinarRecording, "Synthetic audio requires isolated webinar recording mode");
+const recordingAudio = webinarAudio ? await import("./recording-audio.mjs") : undefined;
 assert(!webinarRecording || env.VALIDATION_RECORDING !== "true",
   "Run webinar recording separately from the ordinary recording cycle");
 const runAbort = new AbortController();
@@ -83,7 +87,8 @@ const report = {
   result: "running",
   endpoints: { api: apiOrigin, gateway: browserOrigin, sfu: sfuUrl },
   safety: {
-    generatedVideoOnly: true,
+    generatedVideoOnly: !webinarAudio,
+    ...(webinarAudio ? { generatedAudioMarkers: true } : {}),
     audioSources: 0,
     deviceAccess: false,
     mediaPlayback: false,
@@ -94,7 +99,7 @@ const report = {
     ? `TURN/${forcedRelay.toUpperCase()} relay`
     : "any ICE route",
   limitations: [
-    "No audio is generated. Microphone restrictions are checked against signed grants and SFU permissions; audible/audio-packet delivery is not tested.",
+    webinarAudio ? "Only generated stage/backstage audio markers are sent to the isolated recording; no device or playback is used." : "No audio is generated. Microphone restrictions are checked against signed grants and SFU permissions; audible/audio-packet delivery is not tested.",
   ],
   checks: [],
   cleanup: {},
@@ -318,16 +323,27 @@ async function connect(client, grant, receiveVideo = false) {
       void reader?.cancel().catch(() => {});
     };
     room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
-      if (track.kind !== TrackKind.KIND_VIDEO || !publication.sid) return;
+      const audio = track.kind === TrackKind.KIND_AUDIO && peer.monitor;
+      if ((!audio && track.kind !== TrackKind.KIND_VIDEO) || !publication.sid) return;
+      if (audio && audio.identity !== participant.identity) {
+        audio.unexpected = true;
+        return;
+      }
       cancel(publication.sid);
-      const reader = new VideoStream(track).getReader();
+      const reader = audio
+        ? new AudioStream(track, { sampleRate: 48000, numChannels: 1, frameSizeMs: 20 }).getReader()
+        : new VideoStream(track).getReader();
       peer.readers.set(publication.sid, reader);
       peer.decodeTasks.push(
         (async () => {
           try {
             while (!peer.closed) {
-              const { done } = await reader.read();
+              const { done, value } = await reader.read();
               if (done || peer.closed) break;
+              if (audio) {
+                audio.scan.push(Buffer.from(value.data.buffer, value.data.byteOffset, value.data.byteLength));
+                continue;
+              }
               peer.decoded.set(
                 participant.identity,
                 (peer.decoded.get(participant.identity) ?? 0) + 1,
@@ -338,7 +354,7 @@ async function connect(client, grant, receiveVideo = false) {
             if (peer.readers.get(publication.sid) === reader)
               peer.readers.delete(publication.sid);
           }
-        })().catch(() => {}),
+        })().catch(() => { if (audio && !peer.closed) audio.failed = true; }),
       );
     });
     room.on(RoomEvent.TrackUnsubscribed, (_track, publication) =>
@@ -481,7 +497,9 @@ async function publish(peer, screenShare = false, marker) {
   return p;
 }
 async function videoBytes(peer) {
-  return (await peer.room.getRtcStats()).publisherStats
+  const stats = (await peer.room.getRtcStats()).publisherStats;
+  if (recordingAudio) return recordingAudio.outboundMediaBytes(stats, "video");
+  return stats
     .filter((entry) => entry.stats.case === "outboundRtp")
     .reduce(
       (sum, entry) => sum + Number(entry.stats.value.sent?.bytesSent || 0),
@@ -582,6 +600,7 @@ async function close(peer) {
   if (peer.closed) return;
   peer.closed = true;
   peer.stop = true;
+  if (peer.recordingAudio) await bounded(peer.recordingAudio.close(), "recording audio close", 8000).catch(() => {});
   await peer.framesTask;
   await peer.track?.close().catch(() => {});
   await Promise.allSettled(
@@ -706,6 +725,17 @@ async function cleanupWebinarRecording() {
     encryptedFixtureRetainedForNormalRetention: !!owner.id };
 }
 
+async function recordingAudioProgress(webinar) {
+  const [stageStats, backstageStats] = await Promise.all([
+    webinar.stage.room.getRtcStats(), webinar.backstage.room.getRtcStats(),
+  ]);
+  return {
+    stageBytes: recordingAudio.outboundMediaBytes(stageStats.publisherStats, "audio"),
+    backstageBytes: recordingAudio.outboundMediaBytes(backstageStats.publisherStats, "audio"),
+    stageSamples: webinar.stage.recordingAudio.snapshot().samples,
+    backstageSamples: webinar.backstage.recordingAudio.snapshot().samples,
+  };
+}
 async function recordingCycle(client, code, webinar) {
   const mailpit = env.VALIDATION_MAILPIT_URL || "http://mailpit:8025";
   assert(
@@ -765,6 +795,25 @@ async function recordingCycle(client, code, webinar) {
       backstageRoom: webinar.backstage.roomName };
     report.webinarRecording = { code, stageRoom: recordingOwner.stageRoom,
       backstageRoom: recordingOwner.backstageRoom, contentVerification: "pending" };
+    if (webinarAudio) {
+      assert(peers.has(webinar.stage) && peers.has(webinar.backstage) &&
+        roomNames.has(webinar.stage.roomName) && roomNames.has(webinar.backstage.roomName) &&
+        webinar.stage.roomName !== webinar.backstage.roomName, "Audio markers require owned isolated webinar rooms");
+      report.webinarRecording.audio = { enabled: true, synthetic: true, playback: false,
+        markers: recordingAudio.recordingAudioMarkers, contentVerification: "pending" };
+      webinar.audience.monitor = {
+        identity: webinar.stage.id, scan: recordingAudio.scanRecordingAudio(),
+      };
+      const rtc = { AudioSource, AudioFrame, LocalAudioTrack, TrackPublishOptions, TrackSource };
+      for (const role of ["stage", "backstage"]) {
+        webinar[role].recordingAudio = await bounded(recordingAudio.publishRecordingAudio(webinar[role].room, role, rtc), "publish recording audio marker", 8000);
+        report.safety.audioSources++;
+      }
+      await until("both synthetic recording audio publishers send RTP", async () => {
+        const value = await recordingAudioProgress(webinar);
+        return value.stageBytes > 0 && value.backstageBytes > 0 && value.stageSamples >= 4800 && value.backstageSamples >= 4800;
+      });
+    }
     await save();
   }
   await client.call(path("/recordings"), {});
@@ -794,7 +843,7 @@ async function recordingCycle(client, code, webinar) {
     2000,
   );
   await checkpoint(
-    "recorder is active before the thirty-second silent capture",
+    "recorder is active before the thirty-second capture",
   );
   if (webinar) {
     const jobs = await ownedEgress(recordingOwner);
@@ -805,6 +854,8 @@ async function recordingCycle(client, code, webinar) {
     let sent = await videoBytes(webinar.backstage);
     let decoded = webinar.audience.decoded.get(webinar.stage.id) ?? 0;
     const before = { backstageBytes: sent, stageFrames: decoded };
+    let audioBefore, audioPrevious;
+    if (webinarAudio) audioBefore = audioPrevious = await recordingAudioProgress(webinar);
     for (let sample = 0; sample < 15; sample++) {
       await delay(2000);
       checkRun();
@@ -812,11 +863,23 @@ async function recordingCycle(client, code, webinar) {
       const nextDecoded = webinar.audience.decoded.get(webinar.stage.id) ?? 0;
       assert(nextSent > sent && nextDecoded > decoded, "Media stalled during recording");
       assert.equal(webinar.audience.decoded.get(webinar.backstage.id) ?? 0, 0);
+      if (webinarAudio) {
+        const value = await recordingAudioProgress(webinar);
+        assert(value.stageBytes > audioPrevious.stageBytes && value.backstageBytes > audioPrevious.backstageBytes &&
+          value.stageSamples > audioPrevious.stageSamples && value.backstageSamples > audioPrevious.backstageSamples,
+          "Synthetic audio stalled during recording");
+        audioPrevious = value;
+      }
       const current = await ownedEgress(recordingOwner);
       assert.equal(current.length, 1);
       assert.equal(current[0].egressId, jobs[0].egressId);
       assert.equal(current[0].status, EgressStatus.EGRESS_ACTIVE);
       sent = nextSent; decoded = nextDecoded;
+    }
+    if (webinarAudio) {
+      const audio = report.webinarRecording.audio, monitor = webinar.audience.monitor;
+      audio.sourceProgress = { before: audioBefore, after: audioPrevious, samples: 15, intervalMilliseconds: 2000 };
+      audio.audience = { ...monitor.scan.diagnostics(), unexpected: !!monitor.unexpected, failed: !!monitor.failed };
     }
     await checkpoint("actual webinar recorder targets only stage while backstage RTP and stage reception continue", {
       egressId: jobs[0].egressId, samples: 15, intervalMilliseconds: 2000, before,
@@ -824,6 +887,13 @@ async function recordingCycle(client, code, webinar) {
     });
   } else await delay(30_000);
   await client.call(path(`/recordings/${row.id}/stop`), {});
+  if (webinar && webinarAudio) {
+    const stopped = await bounded(Promise.all([webinar.stage.recordingAudio.close(), webinar.backstage.recordingAudio.close()]), "stop synthetic recording audio", 8000);
+    assert(stopped.every(Boolean), "Synthetic audio cleanup incomplete");
+    await until("synthetic recording audio tracks removed", async () => (await Promise.all([member(webinar.stage), member(webinar.backstage)])).every((peer) => peer && peer.tracks.every((track) => track.type === 1)));
+    report.webinarRecording.audio.sourcesStopped = true;
+    await save();
+  }
   await until(
     "encrypted recording ready",
     () => recordingState("ready"),
