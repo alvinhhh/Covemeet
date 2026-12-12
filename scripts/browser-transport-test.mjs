@@ -37,10 +37,16 @@ for (const [service, image] of Object.entries(images))
     /^sha256:[a-f0-9]{64}$/,
     `Supply ${service}'s immutable local image ID`,
   );
-const browser = process.env.BROWSER_EXECUTABLE;
+const { engine, executable: browser } = await import(
+  "./validation/test-browser.mjs"
+);
+assert.ok(
+  ["chromium", "firefox"].includes(engine),
+  "Browser transport requires chromium or firefox",
+);
 assert.ok(
   browser && path.isAbsolute(browser),
-  "BROWSER_EXECUTABLE must name an installed Chromium executable",
+  "BROWSER_EXECUTABLE must be an installed browser's absolute path",
 );
 await access(browser, constants.X_OK);
 await access(
@@ -190,6 +196,7 @@ await save(fixture, {
   base: `http://127.0.0.1:${apiPort}/`,
   turnPort,
   creationKey,
+  engine,
   browser,
   output: results,
 });
@@ -198,6 +205,7 @@ const sourceHashes = Object.fromEntries(
     [
       "scripts/browser-transport-test.mjs",
       "scripts/validation/browser-transport.mjs",
+      "scripts/validation/test-browser.mjs",
       "infra/compose.browser-transport-test.yaml",
     ].map(async (file) => [
       file,
@@ -209,6 +217,7 @@ const sourceHashes = Object.fromEntries(
 );
 const owner = {
   project,
+  engine,
   images,
   sourceHashes,
   ports: { apiTcp: apiPort, turnUdp: turnPort },
@@ -319,7 +328,12 @@ try {
         cwd: root,
         timeout: 240000,
         maxBuffer: 1024 * 1024,
-        env: { ...dockerEnv, BROWSER_TRANSPORT_FIXTURE: fixture },
+        env: {
+          ...dockerEnv,
+          BROWSER_TRANSPORT_FIXTURE: fixture,
+          BROWSER_ENGINE: engine,
+          BROWSER_EXECUTABLE: browser,
+        },
       },
     );
   } catch (error) {

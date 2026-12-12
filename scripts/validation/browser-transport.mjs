@@ -5,9 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
-delete process.env.DEBUG;
-delete process.env.PWDEBUG;
-const { chromium } = await import("playwright-core");
+const { engine, executable, launchBrowser } = await import(
+  "./test-browser.mjs"
+);
 process.umask(0o077);
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const configPath = process.env.BROWSER_TRANSPORT_FIXTURE;
@@ -22,6 +22,16 @@ assert.equal(
 assert.equal((await stat(configPath)).mode & 0o777, 0o600);
 assert.equal((await stat(path.dirname(configPath))).mode & 0o777, 0o700);
 const fixture = JSON.parse(await readFile(configPath, "utf8"));
+assert.ok(
+  ["chromium", "firefox"].includes(fixture.engine),
+  "Browser transport requires chromium or firefox",
+);
+assert.equal(engine, fixture.engine, "Browser engine differs from the fixture");
+assert.equal(
+  executable,
+  fixture.browser,
+  "Browser executable differs from the fixture",
+);
 assert.match(fixture.project, /^covemeet-browser-transport-[a-f0-9]{12}$/);
 assert.equal(
   fixture.output,
@@ -44,6 +54,7 @@ const hostName = "Transport host",
   title = `Transport ${suffix}`;
 const report = {
   passed: false,
+  engine,
   checks: [],
   samples: {},
   safety: {},
@@ -668,17 +679,7 @@ async function checkBreakout() {
   report.checks.push("host assigns the guest to a breakout, the guest returns and both cameras resume");
 }
 try {
-  browser = await chromium.launch({
-    executablePath: fixture.browser,
-    headless: true,
-    chromiumSandbox: true,
-    args: ["--mute-audio", "--autoplay-policy=no-user-gesture-required"],
-    env: Object.fromEntries(
-      ["PATH", "HOME", "LANG", "TMPDIR"]
-        .filter((k) => process.env[k])
-        .map((k) => [k, process.env[k]]),
-    ),
-  });
+  browser = await launchBrowser({ transport: true });
   report.browser = browser.version();
   const hostContext = await context(),
     guestContext = await context();
@@ -987,6 +988,7 @@ try {
 }
 console.log(
   JSON.stringify({
+    engine,
     passed: report.passed,
     stage: report.stage,
     checks: report.checks,

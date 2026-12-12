@@ -102,24 +102,25 @@ To use an already isolated, self-hosted test installation, set `BASE_URL` to its
 
 ## Two-browser synthetic transport
 
-`scripts/browser-transport-test.mjs` is an optional local test of lobby admission, keyboard chat and unread notifications, video, a speaking indicator, whiteboard permissions, screen sharing, breakout assignment and return, reconnecting after a reload, and leaving. It runs two clean Chromium contexts against its own disposable self-hosted core, PostgreSQL and embedded TURN/UDP server. Both browsers must select actual relay candidates with connected DTLS and exchange increasing RTP bytes and decoded video frames. The report records decoded frames per second and cipher names. Repeat from separate networks with real devices before choosing a public deployment size.
+`scripts/browser-transport-test.mjs` is an optional local test of lobby admission, keyboard chat and unread notifications, video, a speaking indicator, whiteboard permissions, screen sharing, breakout assignment and return, reconnecting after a reload, and leaving. It runs two clean Chromium or Firefox contexts against its own disposable self-hosted core, PostgreSQL and embedded TURN/UDP server. Both browsers must select actual relay candidates with connected DTLS and exchange increasing RTP bytes and decoded video frames. The report records decoded frames per second and cipher names. Repeat from separate networks with real devices before choosing a public deployment size.
 
-Install the validation dependencies above and provide a compatible Chromium executable or Playwright Chromium headless shell. Build the three images below from the repository root. The runner uses their local image IDs and never builds or pulls images.
+Install the validation dependencies and Playwright Firefox as shown above. Build the three images below from the repository root. The runner uses their local image IDs and never builds or pulls images.
 
 ```sh
 docker build -t covemeet-core:generation-test .
 docker build -f infra/livekit.Dockerfile -t covemeet-livekit:local .
 docker build -f infra/postgres.Dockerfile -t covemeet-postgres:17.12-alpine3.24 .
-BROWSER_EXECUTABLE=/absolute/path/to/compatible/chromium \
-BROWSER_TRANSPORT_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
-BROWSER_TRANSPORT_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
-BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect covemeet-postgres:17.12-alpine3.24 --format '{{.Id}}')" \
-  node scripts/browser-transport-test.mjs
+export BROWSER_TRANSPORT_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')"
+export BROWSER_TRANSPORT_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')"
+export BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect covemeet-postgres:17.12-alpine3.24 --format '{{.Id}}')"
+
+BROWSER_EXECUTABLE=/absolute/path/to/compatible/chromium node scripts/browser-transport-test.mjs
+BROWSER_ENGINE=firefox node scripts/browser-transport-test.mjs
 ```
 
 The runner requires a local Docker socket. It publishes only two available `127.0.0.1` ports: the application TCP port and authenticated TURN/UDP port. Raw signaling, direct RTC, PostgreSQL and the bounded internal relay range remain unmapped. It uses fresh credentials, no existing installation or trust, and limits the three containers to 2 CPUs and 1.25 GiB total. Run separately from other media/recording jobs on a laptop.
 
-The test replaces camera and screen capture with animated canvases, and microphone input with an in-memory oscillator. Chrome and every media element are muted. Audio destination connections are blocked. The guest must see the moving screen share, zoom in, return to Fit and see sharing stop. Screenshots contain only generated fixture content, with password and read-only link inputs masked.
+The test replaces camera and screen capture with animated canvases, and microphone input with an in-memory oscillator. Both engines run muted. The test also mutes every media element. Audio destination connections are blocked. The guest must see the moving screen share, zoom in, return to Fit and see sharing stop. Screenshots contain only generated fixture content, with password and read-only link inputs masked.
 
 Each Docker startup, browser run and teardown is bounded (100, 240 and 65 seconds respectively). The browser closes its pages first and allows 35 seconds for browser closure, including Playwright's forced cleanup window. Unconfirmed browser, meeting or fixture cleanup fails the run. Sanitized diagnostics, media counters and screenshots go under `test-results/browser-transport/`. If Docker cleanup cannot be confirmed, the exact ownership journal and private recovery configuration remain under `runtime/browser-transport-*`; recover only that project before another run. A reload reconnects the admitted session and explicitly restarts video when needed; automatic camera restoration across a full document reload is not required.
 

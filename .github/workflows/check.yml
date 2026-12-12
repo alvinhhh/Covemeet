@@ -132,14 +132,17 @@ jobs:
           BROWSER_REJOIN_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
           BROWSER_REJOIN_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
             node scripts/browser-rejoin-test.mjs
-      - name: Two-browser video, audio and reconnect through TURN
-        timeout-minutes: 8
+      - name: Install Playwright Firefox
+        timeout-minutes: 5
+        run: node scripts/validation/node_modules/playwright-core/cli.js install --with-deps firefox
+      - name: Chrome and Firefox video, audio and reconnect through TURN
+        timeout-minutes: 15
         run: |
-          BROWSER_EXECUTABLE="$(command -v google-chrome || command -v chromium)" \
-          BROWSER_TRANSPORT_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')" \
-          BROWSER_TRANSPORT_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')" \
-          BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect covemeet-postgres:17.12-alpine3.24 --format '{{.Id}}')" \
-            node scripts/browser-transport-test.mjs
+          export BROWSER_TRANSPORT_IMAGE="$(docker image inspect covemeet-core:generation-test --format '{{.Id}}')"
+          export BROWSER_TRANSPORT_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')"
+          export BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect covemeet-postgres:17.12-alpine3.24 --format '{{.Id}}')"
+          BROWSER_EXECUTABLE="$(command -v google-chrome || command -v chromium)" node scripts/browser-transport-test.mjs
+          BROWSER_ENGINE=firefox node scripts/browser-transport-test.mjs
       - name: Browser regression evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
