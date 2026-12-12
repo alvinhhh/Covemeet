@@ -8,21 +8,25 @@ Use these tests on a separate machine before picking a room size. They run the s
 | `meeting` | 9 | 91 | Each receiver gets all nine videos and audio tracks. |
 | `webinar` | 1 | 1,000 | Each viewer gets the presenter’s video and audio. |
 
-Publishers send a 320×180 VP8 video at 15 fps and a mono Opus track. Only receivers subscribe. The clients join through the API and signaling gateway, then assemble media samples without decoding or rendering them. The run checks the room roster, DTLS state and each expected stream. Packet, byte and sample counts must all advance in each half of every observation window. The final window lasts at least 30 seconds.
+Publishers send a 320×180 VP8 video at 15 fps and a mono Opus track. Only receivers subscribe. The clients join through the API and signaling gateway, then assemble media samples without decoding or rendering them. The run checks the room roster, DTLS state and each expected stream. Packet, byte and sample counts must all advance in each half of every observation window. The worker timestamps each snapshot on its monotonic clock before sending the result. The final window lasts at least 30 seconds.
 
 ## Run a profile
 
-Use a non-root account on Linux or macOS with a local Docker Unix socket, Linux containers on cgroup v2, at least 6 CPUs (8 for the webinar), 8 GB of Docker memory and 8 GiB free in Docker storage. Install Node.js 22.12+, Go 1.26+, FFmpeg with libvpx and libopus, and OpenSSL 3. The first build downloads Go modules. Stop competing builds before measuring.
+Use a non-root account on Linux or macOS with a local Docker Unix socket, Linux containers on cgroup v2, at least 6 CPUs (8 for the webinar), 8 GB of Docker memory and 8 GiB free in Docker storage. The [manual Linux workflow](../.github/workflows/media-validation.yml) can also run on a dedicated four-CPU machine with 12 GiB when no other containers are running. The media, timing and cleanup checks are the same.
+
+Install Node.js 22.12+, Go 1.26+, FFmpeg with libvpx and libopus, and OpenSSL 3. The first build downloads Go modules. Stop competing builds before measuring.
 
 From the repository root, prepare the images once.
 
 ```sh
 docker build -t covemeet:reviewed .
 docker build -f infra/livekit.Dockerfile -t covemeet-livekit:reviewed .
-docker pull postgres:17.11-alpine3.23
-docker pull redis:8.2.10-alpine3.22
+docker build -f infra/postgres.Dockerfile -t covemeet-postgres:17.12-alpine3.24 .
+docker build -f infra/redis.Dockerfile -t covemeet-redis:8.2.13-alpine3.22 .
 export COVEMEET_APP_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet:reviewed)"
 export COVEMEET_LIVEKIT_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet-livekit:reviewed)"
+export COVEMEET_POSTGRES_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet-postgres:17.12-alpine3.24)"
+export COVEMEET_REDIS_IMAGE="$(docker image inspect --format '{{.Id}}' covemeet-redis:8.2.13-alpine3.22)"
 ```
 
 Run one profile at a time. Start with the relay test. Review the result before starting a larger run.
@@ -45,6 +49,7 @@ Each run prints its directory under `test-results/capacity/`.
 
 - `summary.json` records the image IDs, service resource samples, last successful step and cleanup. Require a successful exit, `status: passed`, the final peer count and all three cleanup flags.
 - `report.json` includes stream counts, minimum samples per stream, packet gaps, database writes and worker resource use. Each step also has raw counter snapshots. Gaps can include late or out-of-order packets.
+- `hostEnd` measures how long the host took to close the room after the last observation. All signaling connections must close, PostgreSQL must show a completed cleanup, and LiveKit must report no remaining room before fixture teardown.
 - A stop can mean that the test machine ran out of headroom. Inspect `stop`, `error` and the last stage before drawing conclusions. The API and generated clients share a CPU and memory budget. The runner stops on sustained CPU saturation, high memory use, rapid projected growth or a database directory reaching 3.5 GiB.
 - If cleanup fails, inspect the matching Docker resources by their exact run label. Remove only the resources for the failed run. Keep the reports private.
 

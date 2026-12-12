@@ -39,6 +39,18 @@ export function streams(snapshot, peers, { relayOnly = false } = {}) {
   }
   return values;
 }
+export function sampleIntervalMs(before, after, minimumMs) {
+  const a = before.sampledMicros;
+  const b = after.sampledMicros;
+  assert(
+    Number.isSafeInteger(a) && a >= 0 && Number.isSafeInteger(b) && b > a,
+    "Missing or out-of-order media snapshot",
+  );
+  const elapsed = (b - a) / 1000;
+  assert(elapsed >= minimumMs, "Media measurement window was too short");
+  return elapsed;
+}
+
 export function progress(before, after, peers, options) {
   const a = streams(before, peers, options),
     b = streams(after, peers, options);
@@ -182,6 +194,33 @@ export function checkRoomState(state, id, total, audience) {
 }
 export const admissionGapMs = (profile, index) =>
   profile === "webinar" && index > 250 ? 250 : 0;
+
+// Teardown owns every relay created by the cohort, including a sibling that
+// finished opening a local socket just as another admission failed.
+export async function admitBatch(indices, admit, controller) {
+  await Promise.allSettled(
+    indices.map(async (index) => {
+      try {
+        controller.signal.throwIfAborted();
+        await admit(index);
+      } catch (error) {
+        controller.abort(error);
+      }
+    }),
+  );
+  controller.signal.throwIfAborted();
+}
+
+export function verifyWorkerStop(message, stopId) {
+  assert(
+    Number.isSafeInteger(stopId) &&
+      stopId > 0 &&
+      message.id === stopId &&
+      message.type === "finished" &&
+      message.clean === true,
+    "worker exited without completing the requested stop",
+  );
+}
 export function burstPauseMs(meanCores, quotaCores) {
   assert(
     Number.isFinite(meanCores) &&

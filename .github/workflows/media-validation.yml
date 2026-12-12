@@ -1,0 +1,102 @@
+name: Media validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Isolated media tests
+        type: choice
+        options: [all, recording, meeting, webinar]
+        default: all
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  media:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(inputs.profile == 'all' && '["recording","meeting","webinar"]' || format('["{0}"]', inputs.profile)) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.profile != 'recording'
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Prepare the fixture
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          docker build -t covemeet:media .
+          docker build -f infra/livekit.Dockerfile -t covemeet-livekit:media .
+          docker build -f infra/postgres.Dockerfile -t covemeet-postgres:media .
+          docker build -f infra/redis.Dockerfile -t covemeet-redis:media .
+      - name: Prepare the recorder
+        if: matrix.profile == 'recording'
+        run: |
+          docker build --target media-generation-test -t covemeet:peer .
+          docker build -f infra/caddy-local.Dockerfile -t covemeet-caddy:media .
+          docker pull axllent/mailpit:v1.31.4
+          docker build -f infra/egress.Dockerfile -t covemeet-egress:media .
+      - name: Run the selected media checks
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          image_id() { docker image inspect --format '{{.Id}}' "$1"; }
+          if [ "$PROFILE" = recording ]; then
+            export RECORDING_TEST_APP_IMAGE="$(image_id covemeet:media)"
+            export RECORDING_TEST_RUNNER_IMAGE="$(image_id covemeet:peer)"
+            export RECORDING_TEST_EGRESS_IMAGE="$(image_id covemeet-egress:media)"
+            export RECORDING_TEST_LIVEKIT_IMAGE="$(image_id covemeet-livekit:media)"
+            export RECORDING_TEST_POSTGRES_IMAGE="$(image_id covemeet-postgres:media)"
+            export RECORDING_TEST_REDIS_IMAGE="$(image_id covemeet-redis:media)"
+            export RECORDING_TEST_MAILPIT_IMAGE="$(image_id axllent/mailpit:v1.31.4)"
+            export RECORDING_TEST_CADDY_IMAGE="$(image_id covemeet-caddy:media)"
+            node scripts/recording-test.mjs --execute-reviewed-fixture --webinar --audio
+            node scripts/recording-test.mjs --execute-reviewed-fixture
+          else
+            export COVEMEET_APP_IMAGE="$(image_id covemeet:media)"
+            export COVEMEET_LIVEKIT_IMAGE="$(image_id covemeet-livekit:media)"
+            export COVEMEET_POSTGRES_IMAGE="$(image_id covemeet-postgres:media)"
+            export COVEMEET_REDIS_IMAGE="$(image_id covemeet-redis:media)"
+            if [ "$PROFILE" = meeting ]; then
+              node scripts/capacity-test.mjs --execute-reviewed-fixture turn-tls
+            fi
+            node scripts/capacity-test.mjs --execute-reviewed-fixture "$PROFILE"
+          fi
+      - name: Keep measurements only
+        if: always()
+        run: |
+          mkdir -p measurements
+          for file in test-results/capacity/*/report.json test-results/capacity/*/summary.json \
+                      test-results/recording/*/result.json test-results/recording/*/media-controls.json; do
+            [ -f "$file" ] || continue
+            dir="measurements/$(basename "$(dirname "$file")")"
+            mkdir -p "$dir"
+            jq '{
+              profile, startedAt, finishedAt, images, status, result, passed, cleanup,
+              resourceSamples, workerResourceSamples, resources, info, lastPassed,
+              stages, hostEnd, residualStage, recorderResources, capacity,
+              audioCoverage, audioContent, content,
+              failure: (.failure | if type == "object" then .stage else . end),
+              webinar: (.webinarRecording | {content,
+                audio: (.audio | {coverage, decoded, audience})})
+            } | with_entries(select(.value != null))' "$file" > "$dir/$(basename "$file")"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: media-${{ matrix.profile }}-${{ github.sha }}
+          path: measurements/
+          if-no-files-found: ignore
+          retention-days: 7

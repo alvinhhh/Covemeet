@@ -40,9 +40,17 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const images = {
   app: process.env.COVEMEET_APP_IMAGE,
   livekit: process.env.COVEMEET_LIVEKIT_IMAGE,
-  postgres: "postgres:17.11-alpine3.23",
-  redis: "redis:8.2.10-alpine3.22",
+  postgres:
+    process.env.COVEMEET_POSTGRES_IMAGE ?? "covemeet-postgres:17.12-alpine3.24",
+  redis: process.env.COVEMEET_REDIS_IMAGE ?? "covemeet-redis:8.2.13-alpine3.22",
 };
+for (const key of ["COVEMEET_POSTGRES_IMAGE", "COVEMEET_REDIS_IMAGE"])
+  if (process.env[key] !== undefined)
+    assert.match(
+      process.env[key],
+      /^sha256:[a-f0-9]{64}$/,
+      `Set ${key} to a local image ID`,
+    );
 for (const key of ["app", "livekit"])
   assert.match(
     images[key] ?? "",
@@ -91,12 +99,19 @@ const arch = {
   amd64: "amd64",
 }[info.arch];
 assert.ok(
-  arch && info.cpus >= requiredCpus && info.bytes >= 7.5 * 1024 ** 3,
-  `Use a ${requiredCpus}+ CPU, 8 GB Docker host`,
+  arch && info.cpus >= 4 && info.bytes >= 7.5 * 1024 ** 3,
+  "Docker needs at least four CPUs and 8 GB memory",
 );
 const existing = (await docker(["ps", "--no-trunc", "-q"]))
   .split("\n")
   .filter(Boolean);
+if (info.cpus < requiredCpus)
+  assert.ok(
+    process.platform === "linux" &&
+      info.bytes >= 12 * 1024 ** 3 &&
+      !existing.length,
+    "Smaller hosts require an idle Linux Docker engine and 12 GiB memory",
+  );
 if (existing.length) {
   const rows = (
     await docker([
@@ -191,7 +206,7 @@ async function start(name, image, options, args = [], env = {}) {
 async function prepare() {
   await mkdir(files);
   await mkdir(fixtures);
-  for (const file of ["run-profile.mjs", "measurement.mjs"])
+  for (const file of ["run-profile.mjs", "measurement.mjs", "signaling.mjs"])
     await copyFile(
       path.join(root, "scripts/validation/capacity", file),
       path.join(files, file),

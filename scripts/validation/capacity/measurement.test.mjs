@@ -3,14 +3,62 @@ import assert from "node:assert/strict";
 import {
   streams,
   progress,
+  sampleIntervalMs,
   projectedMemory,
   validateTURNConfiguration,
   parseCgroupCPU,
   cpuDelta,
   checkRoomState,
+  admitBatch,
   admissionGapMs,
   burstPauseMs,
+  verifyWorkerStop,
 } from "./measurement.mjs";
+
+test("failed admission aborts its siblings and waits for late relays before teardown", async () => {
+  const controller = new AbortController();
+  const failure = new Error("admission failed");
+  const opened = [],
+    closed = [];
+  const work = admitBatch(
+    [0, 1, 2, 3],
+    async (index) => {
+      await Promise.resolve();
+      if (index === 0) throw failure;
+      await new Promise((resolve) =>
+        controller.signal.addEventListener("abort", resolve, { once: true }),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      opened.push(index);
+      controller.signal.throwIfAborted();
+    },
+    controller,
+  );
+  await assert.rejects(work, (error) => error === failure);
+  closed.push(...opened);
+  assert.deepEqual(closed, [1, 2, 3]);
+  await assert.rejects(
+    admitBatch([4], async () => opened.push(4), controller),
+    /admission failed/,
+  );
+  assert.deepEqual(opened, closed);
+});
+
+test("a worker cannot prove host disconnection by exiting on its own", () => {
+  const stopped = { type: "finished", id: 2030, clean: true };
+  verifyWorkerStop(stopped, 2030);
+  for (const id of [undefined, 0, 2029])
+    assert.throws(() => verifyWorkerStop(stopped, id), /requested stop/);
+  for (const invalid of [
+    { id: undefined },
+    { clean: false },
+    { type: "expect-end" },
+  ])
+    assert.throws(
+      () => verifyWorkerStop({ ...stopped, ...invalid }, 2030),
+      /requested stop/,
+    );
+});
 test("state polling checks who is signed in and rejects exposed webinar viewers", () => {
   const me = { id: "a", status: "admitted", role: "viewer" };
   const state = {
@@ -211,4 +259,14 @@ test("large admissions are paced and high measured CPU adds a bounded burst paus
   assert.equal(burstPauseMs(2.54, 3), 0);
   assert.equal(burstPauseMs(2.55, 3), 1000);
   assert.equal(burstPauseMs(3, 3), 1000);
+});
+
+test("media windows use the worker clock and reject short or stale measurements", () => {
+  const first = { sampledMicros: 40000 };
+  const next = { sampledMicros: 15040200 };
+  assert.equal(sampleIntervalMs(first, next, 15000), 15000.2);
+  assert.throws(() => sampleIntervalMs(first, next, 15001), /too short/);
+  assert.throws(() => sampleIntervalMs(next, first, 5000), /out-of-order/);
+  assert.throws(() => sampleIntervalMs(first, first, 5000), /out-of-order/);
+  assert.throws(() => sampleIntervalMs(first, {}, 5000), /Missing/);
 });

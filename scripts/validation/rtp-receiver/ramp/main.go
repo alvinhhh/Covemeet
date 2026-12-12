@@ -180,7 +180,7 @@ func decodeCommand(data []byte) (command, error) {
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return c, errors.New("invalid command")
 	}
-	if c.Type != "join" && (c.Type != "snapshot" && c.Type != "stop" || c.ID < 1 || c.ID > 1000000 || c.URL != "" || c.Token != "" || c.Publisher) {
+	if c.Type != "join" && (c.Type != "snapshot" && c.Type != "expect-end" && c.Type != "stop" || c.ID < 1 || c.ID > 1000000 || c.URL != "" || c.Token != "" || c.Publisher) {
 		return c, errors.New("invalid command fields")
 	}
 	return c, nil
@@ -268,6 +268,21 @@ func readRTP(ctx context.Context, p *peer, track *webrtc.TrackRemote, publicatio
 		}
 	}
 }
+
+// Allow the controller to finish its last measurement and ask every peer
+// to disconnect before the worker's independent safety timeout.
+func workerLifetime(profile string) time.Duration {
+	switch profile {
+	case "turn-tls":
+		return 90 * time.Second
+	case "meeting":
+		return 10 * time.Minute
+	case "webinar":
+		return 20*time.Minute + 20*time.Second
+	}
+	return 0
+}
+
 func main() {
 	if runtime.GOOS != "linux" || len(os.Args) != 1 {
 		os.Exit(1)
@@ -276,7 +291,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	profile := os.Getenv("CAPACITY_PROFILE")
-	if profile != "meeting" && profile != "webinar" && profile != "turn-tls" {
+	runLimit := workerLifetime(profile)
+	if runLimit == 0 {
 		os.Exit(1)
 	}
 	relayOnly := profile == "turn-tls"
@@ -290,10 +306,6 @@ func main() {
 		}
 	} else if os.Getenv("SSL_CERT_FILE") != "" {
 		os.Exit(1)
-	}
-	runLimit := 10 * time.Minute
-	if relayOnly {
-		runLimit = 90 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, runLimit)
 	defer cancel()
@@ -353,6 +365,7 @@ func main() {
 			}
 		}
 	}()
+	var stopID int
 loop:
 	for {
 		select {
@@ -360,6 +373,11 @@ loop:
 			break loop
 		case c, ok := <-input:
 			if !ok {
+				break loop
+			}
+			if closing.Load() && c.Type != "stop" {
+				emit(map[string]any{"type": "fault", "failure": "command-after-end"})
+				failed.Store(true)
 				break loop
 			}
 			switch c.Type {
@@ -432,6 +450,8 @@ loop:
 					emit(map[string]any{"type": "joined", "id": c.ID, "publisher": c.Publisher, "identity": p.room.LocalParticipant.Identity()})
 				}(c, p)
 			case "snapshot":
+				// Measure at the source, before JSON serialization and IPC.
+				sampledAt := time.Since(started).Microseconds()
 				peersMu.Lock()
 				rows := make([]map[string]any, 0, len(peers))
 				for _, p := range peers {
@@ -448,8 +468,14 @@ loop:
 				peersMu.Unlock()
 				var memory runtime.MemStats
 				runtime.ReadMemStats(&memory)
-				emit(map[string]any{"type": "snapshot", "id": c.ID, "rows": rows, "goHeapBytes": memory.HeapAlloc, "goroutines": runtime.NumGoroutine()})
+				emit(map[string]any{"type": "snapshot", "id": c.ID, "sampledMicros": sampledAt, "rows": rows, "goHeapBytes": memory.HeapAlloc, "goroutines": runtime.NumGoroutine()})
+			case "expect-end":
+				// Only after the final sample may the host deliberately close
+				// every session. Keep peers alive until the API check completes.
+				closing.Store(true)
+				emit(map[string]any{"type": "expect-end", "id": c.ID, "peers": len(peers)})
 			case "stop":
+				stopID = c.ID
 				break loop
 			default:
 				fail("invalid-command")
@@ -459,27 +485,29 @@ loop:
 	}
 	closing.Store(true)
 	cancel()
-	joins.Wait()
-	var closes sync.WaitGroup
-	peersMu.Lock()
-	for _, p := range peers {
-		if p.room == nil {
-			continue
-		}
-		closes.Add(1)
-		go func(p *peer) { defer closes.Done(); p.room.Disconnect() }(p)
-	}
-	peersMu.Unlock()
 	done := make(chan struct{})
-	go func() { closes.Wait(); close(done) }()
+	go func() {
+		defer close(done)
+		joins.Wait()
+		var closes sync.WaitGroup
+		for _, p := range peers {
+			if p.room == nil {
+				continue
+			}
+			closes.Add(1)
+			go func(p *peer) { defer closes.Done(); p.room.Disconnect() }(p)
+		}
+		closes.Wait()
+	}()
 	select {
 	case <-done:
-		emit(map[string]any{"type": "finished", "clean": true})
+		// An expired deadline, closed pipe or signal is not a stop request.
 	case <-time.After(15 * time.Second):
-		emit(map[string]any{"type": "finished", "clean": false})
-		os.Exit(1)
+		failed.Store(true)
 	}
-	if failed.Load() {
+	clean := stopID > 0 && !failed.Load()
+	emit(map[string]any{"type": "finished", "id": stopID, "clean": clean})
+	if !clean {
 		os.Exit(1)
 	}
 }

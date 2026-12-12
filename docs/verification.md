@@ -11,6 +11,7 @@ npm ci
 npm run check
 npm test
 npm run build
+node --test scripts/validation/shutdown.test.mjs
 COVEMEET_CAPACITY_ACCEPTANCE=1 node --import tsx --test --test-concurrency=1 apps/api/test/capacity-admission.test.ts
 ```
 
@@ -32,8 +33,8 @@ After deploying, follow the [installation checks](deployment.md#install). Join f
 
 ## GitHub Actions
 
-[Checks](../.github/workflows/check.yml) runs on pull requests and pushes to `main`. It runs the workspace tests, checks admission races, tests mail quotas and PostgreSQL persistence, exercises two browser sessions, tests phone audio, and verifies the HTTPS deployment and recovery path. The full media capacity and recording tests run separately.
+[Checks](../.github/workflows/check.yml) runs on pull requests and pushes to `main`. It runs the workspace tests, checks admission races, tests mail quotas and PostgreSQL persistence, exercises two browser sessions, tests phone audio, and verifies the HTTPS deployment and recovery path. Use [Media validation](../.github/workflows/media-validation.yml) in Actions for the optional media and recording checks. Select `meeting` for TURN/TLS followed by a 100-person call, `webinar` for a presenter and up to 1,000 viewers, `recording` for a webinar with private backstage media and an ordinary meeting, or `all` to run the three jobs on separate Linux machines. The jobs retain measurements for seven days. Each run uses generated media and a temporary mail server.
 
-The dependency job audits both npm lockfiles, including build tools, at moderate severity or higher. It exports a CycloneDX inventory of the installed root workspace. The [API and LiveKit scan](core-image-assessment.md) runs Grype against the built image IDs. [Native SIP validation](../.github/workflows/sip-validation.yml) tests the optional local SIP path and checks the [SIP and Asterisk images](phone-image-assessment.md) on relevant pushes.
+The dependency job audits both npm lockfiles, including build tools, at moderate severity or higher. It exports a CycloneDX inventory of the installed root workspace. The [API and LiveKit scan](core-image-assessment.md) runs Grype against the built image IDs. CI also scans the patched production PostgreSQL, Redis and Caddy image IDs and fails on High or Critical findings. [Native SIP validation](../.github/workflows/sip-validation.yml) tests the optional local SIP path and checks the [SIP and Asterisk images](phone-image-assessment.md) on relevant pushes.
 
-The workflows retain dependency and image reports for 14 days. Inspect the reports for the exact commit and image IDs. Scan any additional images you operate, including the recorder, database, proxy and Redis. Recheck after each rebuild since upstream packages and advisory data can change.
+The workflows retain dependency and image reports for 14 days. Inspect the reports for the exact commit and image IDs. Scan any additional images you operate, including the recorder and alternate database or proxy builds. Recheck after each rebuild since upstream packages and advisory data can change. Exercise the [production upgrade and fresh-volume restore](../scripts/validation/README.md#production-install-and-recovery) with the exact image IDs, then complete the [host reboot checks](deployment.md#health-and-maintenance) before reopening the installation.

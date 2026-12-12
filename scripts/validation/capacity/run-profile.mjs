@@ -8,16 +8,20 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import { trackSignaling } from "./signaling.mjs";
 import {
   streams as streamValues,
   progress as mediaProgress,
+  sampleIntervalMs,
   projectedMemory,
   validateTURNConfiguration,
   parseCgroupCPU,
   cpuDelta,
   checkRoomState,
+  admitBatch,
   admissionGapMs,
   burstPauseMs,
+  verifyWorkerStop,
 } from "./measurement.mjs";
 
 process.umask(0o077);
@@ -140,7 +144,7 @@ const workerReadyPromise = new Promise((resolve) => {
   workerReady = resolve;
 });
 let workerFinished = false,
-  workerClosing = false,
+  stopId,
   resourcePass,
   previousResource,
   previousWorkerResource,
@@ -151,6 +155,14 @@ let workerFinished = false,
   activeStage;
 const cpuHistory = [],
   verifiedTURNClients = new Set();
+abort.signal.addEventListener(
+  "abort",
+  () => {
+    for (const item of pending.values()) item.reject(abort.signal.reason);
+    pending.clear();
+  },
+  { once: true },
+);
 function workerCall(message, ms = 15000) {
   check();
   return new Promise((resolve, reject) => {
@@ -245,7 +257,7 @@ async function relay(client, token) {
     }
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
-  const sockets = new Set();
+  const sockets = trackSignaling();
   server.on("upgrade", (req, socket, head) => {
     let target;
     try {
@@ -258,7 +270,8 @@ async function relay(client, token) {
       maxPayload: 1024 * 1024,
       handshakeTimeout: 10000,
     });
-    sockets.add(upstream);
+    // Failed reconnect attempts after a kick or end never reach handleUpgrade.
+    sockets.watch(upstream);
     upstream.on("error", () => socket.destroy());
     upstream.on("unexpected-response", (_req, response) => {
       response.resume();
@@ -267,7 +280,7 @@ async function relay(client, token) {
     });
     upstream.once("open", () =>
       wss.handleUpgrade(req, socket, head, (local) => {
-        sockets.add(local);
+        sockets.watch(local);
         local.on("message", (data, binary) => {
           if (upstream.readyState === WebSocket.OPEN)
             upstream.send(data, { binary });
@@ -298,8 +311,6 @@ async function relay(client, token) {
           if (local.readyState === WebSocket.OPEN) local.send(data, { binary });
         });
         const close = () => {
-          sockets.delete(local);
-          sockets.delete(upstream);
           local.terminate();
           upstream.terminate();
         };
@@ -313,8 +324,10 @@ async function relay(client, token) {
   await once(server, "listening");
   const value = {
     url: `ws://127.0.0.1:${server.address().port}`,
+    idle: sockets.idle,
+    counts: sockets.counts,
     close: async () => {
-      for (const socket of sockets) socket.terminate();
+      sockets.terminate();
       wss.close();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
@@ -508,7 +521,7 @@ try {
   worker.stdin.on("error", () => abort.abort(new Error("worker input closed")));
   worker.on("error", () => abort.abort(new Error("worker start failed")));
   worker.on("exit", () => {
-    if (!workerClosing && !workerFinished)
+    if (stopId === undefined)
       abort.abort(new Error("worker exited unexpectedly"));
   });
   const lines = createInterface({ input: worker.stdout });
@@ -543,14 +556,12 @@ try {
         continue;
       }
       if (message.type === "finished") {
-        workerFinished = message.clean;
+        verifyWorkerStop(message, stopId);
+        workerFinished = true;
         continue;
       }
       if (message.type === "fault") {
         abort.abort(new Error(`worker ${message.failure}`));
-        for (const item of pending.values())
-          item.reject(new Error(`worker ${message.failure}`));
-        pending.clear();
         continue;
       }
       const item = pending.get(message.id);
@@ -626,8 +637,9 @@ try {
     for (let at = 0; at < additions.length; at += 4) {
       const pauseMs = burstPauseMs(meanRunnerCores, runnerQuotaCores);
       if (pauseMs) await delay(pauseMs, undefined, { signal: abort.signal });
-      await Promise.all(
-        additions.slice(at, at + 4).map(async (index) => {
+      await admitBatch(
+        additions.slice(at, at + 4),
+        async (index) => {
           const gap = admissionGapMs(profile, index);
           if (gap) {
             const now = performance.now(),
@@ -639,24 +651,22 @@ try {
             index,
             index === 0 || (profile === "meeting" && index >= 2 && index < 10),
           );
-        }),
+        },
+        abort,
       );
     }
     activeStage.phase = "warming";
     if (target > 250) await delay(3000, undefined, { signal: abort.signal });
     const first = await stableSnapshot();
-    const startedWindow = Date.now();
     const halfMs = target === targets.at(-1) ? 15000 : 5000;
     const statePoll = target === targets.at(-1) ? [] : undefined;
     if (statePoll) activeStage.statePoll = statePoll;
     activeStage.phase = "first-half";
     await observe(halfMs, statePoll);
     const midpoint = await snapshot();
-    const middleWindow = Date.now();
     activeStage.phase = "second-half";
     await observe(halfMs, statePoll);
     const last = await snapshot();
-    const endedWindow = Date.now();
     activeStage.phase = "validation";
     const serverPeers = await service.listParticipants(mediaRoom);
     assert.equal(serverPeers.length, peers.length);
@@ -670,23 +680,25 @@ try {
       JSON.stringify({ peers, baseline: first, midpoint, final: last }) + "\n",
       { mode: 0o600 },
     );
+    const firstHalfMs = sampleIntervalMs(first, midpoint, halfMs);
+    const secondHalfMs = sampleIntervalMs(midpoint, last, halfMs);
     const stage = {
       totalPeers: peers.length,
       publishers: peers.filter((p) => p.publisher).length,
       subscribers: peers.filter((p) => !p.publisher).length,
-      measuredMs: endedWindow - startedWindow,
-      firstHalfMs: middleWindow - startedWindow,
-      secondHalfMs: endedWindow - middleWindow,
+      measuredMs: firstHalfMs + secondHalfMs,
+      firstHalfMs,
+      secondHalfMs,
       configuredMinimumMs: halfMs * 2,
       serverParticipants: serverPeers.length,
       snapshotFile,
       firstHalf: mediaProgress(first, midpoint, peers, {
         relayOnly,
-        elapsedMs: middleWindow - startedWindow,
+        elapsedMs: firstHalfMs,
       }),
       secondHalf: mediaProgress(midpoint, last, peers, {
         relayOnly,
-        elapsedMs: endedWindow - middleWindow,
+        elapsedMs: secondHalfMs,
       }),
       statePoll,
       resource: await resource(),
@@ -724,6 +736,54 @@ try {
       { mode: 0o600 },
     );
   }
+  // Keep all clients connected until the host ends the room. The fallback
+  // cleanup below must never turn a failed host action into a passing result.
+  check();
+  clearInterval(heartbeat);
+  const ready = await workerCall({ type: "expect-end", id: ++sequence });
+  check();
+  assert.equal(ready.type, "expect-end");
+  assert.equal(ready.peers, peers.length);
+  assert.equal(relays.length, peers.length);
+  assert(
+    relays.every((r) => r.counts().open === 2),
+    "Missing signaling pair before host end",
+  );
+  activeStage = { target: peers.length, phase: "host-end" };
+  const ending = performance.now();
+  const end = await host.request("POST", `/api/meetings/${room}/end`, {});
+  assert.equal(end.ok, true);
+  assert.equal(
+    end.cleanupPending,
+    false,
+    "Host end could not complete media cleanup",
+  );
+  const ended = await store.get(room);
+  assert(ended.ended && ended.locked && ended.cleanupPending === false);
+  assert(!ended.participants.some((p) => p.enforcementPending));
+  const names = [ended.room, ended.webinar?.backstageRoom].filter(Boolean);
+  const closed = () => relays.every((r) => r.idle());
+  while (!closed() && performance.now() - ending < 15000)
+    await delay(50, undefined, { signal: abort.signal });
+  activeStage.signaling = relays.reduce((total, relay) => {
+    const counts = relay.counts();
+    for (const key of Object.keys(counts))
+      total[key] = (total[key] ?? 0) + counts[key];
+    return total;
+  }, {});
+  assert(closed(), "Signaling sockets remained open after host end");
+  assert.equal(
+    (await service.listRooms(names)).length,
+    0,
+    "Media room survived host end",
+  );
+  check();
+  report.hostEnd = {
+    disconnectedPeers: peers.length,
+    signaling: activeStage.signaling,
+    elapsedMs: Math.ceil(performance.now() - ending),
+    cleanupPending: false,
+  };
   report.status = "passed";
 } catch (error) {
   let external;
@@ -757,17 +817,17 @@ try {
     item.reject(new Error("capacity cleanup"));
   pending.clear();
   if (worker) {
-    workerClosing = true;
     if (worker.exitCode === null && worker.signalCode === null) {
-      worker.stdin.write(JSON.stringify({ type: "stop", id: 999999 }) + "\n");
-      worker.stdin.end();
-      await bounded(
-        once(worker, "close"),
-        10000,
-        "worker cleanup timeout",
-      ).catch(() => {
+      const closed = once(worker, "close");
+      stopId = ++sequence;
+      worker.stdin.end(JSON.stringify({ type: "stop", id: stopId }) + "\n");
+      // The worker has a 15-second deadline covering joins and disconnects.
+      try {
+        await bounded(closed, 18000, "worker cleanup timeout");
+      } catch {
         worker.kill("SIGKILL");
-      });
+        await bounded(closed, 2000, "worker did not exit").catch(() => {});
+      }
     }
     report.cleanup.worker = workerFinished && worker.exitCode === 0;
   }
@@ -811,7 +871,6 @@ try {
   }
   report.finishedAt = new Date().toISOString();
   delete report.hostId;
-  delete report.workerExitPromise;
   await writeFile(
     "/results/report.json",
     JSON.stringify(report, null, 2) + "\n",

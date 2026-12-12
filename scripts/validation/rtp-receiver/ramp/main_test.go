@@ -10,6 +10,22 @@ import (
 	"time"
 )
 
+func TestWorkerLifetimeIncludesShutdown(t *testing.T) {
+	for profile, budget := range map[string]time.Duration{
+		"turn-tls": 80 * time.Second,
+		"meeting":  580 * time.Second,
+		"webinar":  20 * time.Minute,
+	} {
+		grace := workerLifetime(profile) - budget
+		if grace < 10*time.Second || grace > 30*time.Second {
+			t.Fatalf("%s worker shutdown grace: %v", profile, grace)
+		}
+	}
+	if workerLifetime("unknown") != 0 {
+		t.Fatal("unrecognized profile allowed")
+	}
+}
+
 // Deterministic container/parser fixtures. No device, encoder or network is used.
 func videoFixture(frames int) []byte {
 	data := make([]byte, 32)
@@ -178,6 +194,14 @@ func TestLoopbackOnlyJoinAndProfileBounds(t *testing.T) {
 	}
 }
 func TestCommandInputRejectsUnknownTrailingAndSecretFields(t *testing.T) {
+	if _, err := decodeCommand([]byte(`{"type":"expect-end","id":2012}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{`{"type":"expect-end","id":1,"token":"x"}`, `{"type":"expect-end","id":0}`, `{"type":"expect-end","id":1,"publisher":true}`} {
+		if _, err := decodeCommand([]byte(input)); err == nil {
+			t.Fatal("invalid end command accepted")
+		}
+	}
 	for _, input := range []string{`{"type":"snapshot","id":1,"secret":"value"}`, `{"type":"snapshot","id":1} {}`, `{"type":"snapshot","id":1,"token":"value"}`, `{"type":"stop","id":0}`, `{"type":"unknown","id":1}`} {
 		if _, err := decodeCommand([]byte(input)); err == nil {
 			t.Fatal("invalid command accepted")
