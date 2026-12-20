@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { trackSignaling } from "./signaling.mjs";
+import { workerExitDiagnostics } from "./worker-exit.mjs";
 import {
   streams as streamValues,
   progress as mediaProgress,
@@ -147,6 +148,8 @@ let sequence = 2000,
 const workerReadyPromise = new Promise((resolve) => {
   workerReady = resolve;
 });
+const workerDiagnostics = workerExitDiagnostics();
+let unexpectedWorkerExit;
 let workerFinished = false,
   stopId,
   resourcePass,
@@ -543,13 +546,17 @@ try {
       CAPACITY_PROFILE: profile,
       ...(relayOnly ? { SSL_CERT_FILE: "/fixtures/ca.crt" } : {}),
     },
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "pipe"],
   });
+  worker.stderr.on("data", (chunk) => workerDiagnostics.drain(chunk));
+  worker.stderr.on("error", () => {});
   worker.stdin.on("error", () => abort.abort(new Error("worker input closed")));
   worker.on("error", () => abort.abort(new Error("worker start failed")));
-  worker.on("exit", () => {
-    if (stopId === undefined)
+  worker.on("exit", (code, signal) => {
+    if (stopId === undefined) {
+      unexpectedWorkerExit = { code, signal };
       abort.abort(new Error("worker exited unexpectedly"));
+    }
   });
   const lines = createInterface({ input: worker.stdout });
   void (async () => {
@@ -906,6 +913,18 @@ try {
         worker.kill("SIGKILL");
         await bounded(closed, 2000, "worker did not exit").catch(() => {});
       }
+    }
+    // stderr can finish draining after exit; attach only safe categories to the
+    // preserved failure record, without replacing the original abort reason.
+    if (unexpectedWorkerExit) {
+      if (!worker.stderr.readableEnded && !worker.stderr.destroyed)
+        await bounded(once(worker.stderr, "end"), 250, "stderr drain timeout")
+          .catch(() => {});
+      report.residualStage ??= {};
+      report.residualStage.workerExit = workerDiagnostics.describe(
+        unexpectedWorkerExit.code,
+        unexpectedWorkerExit.signal,
+      );
     }
     report.cleanup.worker = workerFinished && worker.exitCode === 0;
   }

@@ -27,6 +27,7 @@ import (
 	lksdk "github.com/livekit/server-sdk-go/v2"
 	"github.com/livekit/server-sdk-go/v2/pkg/oggreader"
 	"github.com/livekit/server-sdk-go/v2/pkg/samplebuilder"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
@@ -65,8 +66,66 @@ type peer struct {
 }
 type looper struct {
 	lksdk.BaseSampleProvider
-	samples  []media.Sample
-	provided atomic.Uint64
+	samples                    []media.Sample
+	provided                   atomic.Uint64
+	reportMu                   sync.Mutex
+	report                     *receiverReport
+	reportSource, reportSender uint32
+	reportEpoch                uint64
+}
+
+type receiverReport struct {
+	Epoch           uint64 `json:"epoch"`
+	SampledMicros   int64  `json:"sampledMicros"`
+	HighestSequence uint32 `json:"highestSequence"`
+	CumulativeLost  int32  `json:"cumulativeLost"`
+}
+
+// Keep only the report block for this local stream. SSRCs stay internal.
+func (l *looper) observeReport(packet rtcp.Packet, source uint32, sampledMicros int64) {
+	rr, ok := packet.(*rtcp.ReceiverReport)
+	if !ok || source == 0 || sampledMicros < 0 {
+		return
+	}
+	var match *rtcp.ReceptionReport
+	for i := range rr.Reports {
+		if rr.Reports[i].SSRC == source {
+			if match != nil {
+				return
+			}
+			match = &rr.Reports[i]
+		}
+	}
+	if match == nil {
+		return
+	}
+	l.reportMu.Lock()
+	defer l.reportMu.Unlock()
+	if l.report == nil || l.reportSource != source || l.reportSender != rr.SSRC {
+		l.reportEpoch++
+	} else {
+		advance := match.LastSequenceNumber - l.report.HighestSequence
+		if sampledMicros <= l.report.SampledMicros || advance == 0 || advance >= 1<<31 {
+			return
+		}
+	}
+	// RFC 3550 encodes cumulative loss as a signed 24-bit integer.
+	lost := int32(match.TotalLost & 0xffffff)
+	if lost&0x800000 != 0 {
+		lost -= 1 << 24
+	}
+	l.reportSource, l.reportSender = source, rr.SSRC
+	l.report = &receiverReport{l.reportEpoch, sampledMicros, match.LastSequenceNumber, lost}
+}
+
+func (l *looper) reportSnapshot() *receiverReport {
+	l.reportMu.Lock()
+	defer l.reportMu.Unlock()
+	if l.report == nil {
+		return nil
+	}
+	copy := *l.report
+	return &copy
 }
 
 func (l *looper) NextSample(ctx context.Context) (media.Sample, error) {
@@ -464,12 +523,16 @@ loop:
 								capability.ClockRate = 48000
 								capability.Channels = 2
 							}
-							track, err := lksdk.NewLocalTrack(capability)
+							provider := &looper{samples: spec.samples}
+							var track *lksdk.LocalTrack
+							var err error
+							track, err = lksdk.NewLocalTrack(capability, lksdk.WithRTCPHandler(func(packet rtcp.Packet) {
+								provider.observeReport(packet, uint32(track.SSRC()), time.Since(started).Microseconds())
+							}))
 							if err != nil {
 								fail("publish-track")
 								return
 							}
-							provider := &looper{samples: spec.samples}
 							if err = track.StartWrite(provider, nil); err != nil {
 								fail("publish-writer")
 								return
@@ -503,7 +566,7 @@ loop:
 					if p.publisher {
 						var provided []map[string]any
 						for kind, provider := range p.providers {
-							provided = append(provided, map[string]any{"kind": kind, "samples": provider.provided.Load()})
+							provided = append(provided, map[string]any{"kind": kind, "samples": provider.provided.Load(), "sfuReceiverReport": provider.reportSnapshot()})
 						}
 						row["providedStreams"] = provided
 					}

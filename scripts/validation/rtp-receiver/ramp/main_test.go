@@ -10,8 +10,50 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 )
+
+func TestSFUReceiverReportSelectionAndRollover(t *testing.T) {
+	l := &looper{}
+	rr := func(sender, source, seq, lost uint32) *rtcp.ReceiverReport {
+		return &rtcp.ReceiverReport{SSRC: sender, Reports: []rtcp.ReceptionReport{{SSRC: source, LastSequenceNumber: seq, TotalLost: lost}}}
+	}
+	l.observeReport(rr(7, 99, 10, 0), 42, 1)
+	if l.reportSnapshot() != nil {
+		t.Fatal("foreign stream retained")
+	}
+	l.observeReport(rr(7, 42, 0xfffffff0, 0xffffff), 42, 10)
+	first := l.reportSnapshot()
+	if first == nil || first.CumulativeLost != -1 {
+		t.Fatal("signed loss missing")
+	}
+	l.observeReport(rr(7, 42, 0x10, 2), 42, 20)
+	second := l.reportSnapshot()
+	if second.Epoch != first.Epoch || second.HighestSequence != 0x10 {
+		t.Fatal("rollover rejected")
+	}
+	for _, seq := range []uint32{0x10, 0xf, 0xfffffff0} {
+		l.observeReport(rr(7, 42, seq, 9), 42, 30)
+	}
+	if *l.reportSnapshot() != *second {
+		t.Fatal("stale report replaced progress")
+	}
+	multiple := rr(7, 42, 0x20, 3)
+	multiple.Reports = append(multiple.Reports, multiple.Reports[0])
+	l.observeReport(multiple, 42, 30)
+	if *l.reportSnapshot() != *second {
+		t.Fatal("ambiguous report retained")
+	}
+	l.observeReport(rr(8, 42, 0x30, 3), 42, 40)
+	if l.reportSnapshot().Epoch == second.Epoch {
+		t.Fatal("reporter change lacked new epoch")
+	}
+	l.observeReport(rr(8, 43, 5, 0), 43, 50)
+	if l.reportSnapshot().Epoch != second.Epoch+2 {
+		t.Fatal("local stream change lacked new epoch")
+	}
+}
 
 func TestWorkerLifetimeIncludesShutdown(t *testing.T) {
 	for profile, budget := range map[string]time.Duration{

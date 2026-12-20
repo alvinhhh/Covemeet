@@ -4,6 +4,14 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "n
 import { isIPv4 } from "node:net";
 import { join, resolve } from "node:path";
 
+// Bound the time spent waiting for a batch on quiet calls. At high fan-out
+// the SFU can send one packet to several receivers per system call.
+export const rtcBatchIO = [
+  "  batch_io:",
+  "    batch_size: 32",
+  "    max_flush_interval: 1ms",
+];
+
 const defaults = {
   POSTGRES_TLS_CA_FILE: "../runtime/postgres-tls/root.crt",
   POSTGRES_TLS_CERT_FILE: "../runtime/postgres-tls/server.crt",

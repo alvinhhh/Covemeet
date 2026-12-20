@@ -114,7 +114,9 @@ test("single-site setup and externally provided TURN certificate/key validation"
   init("--site", options.site, "--media-ip", options["media-ip"]);
   const values = await env();
   assert.equal(values.CADDY_SITES, options.site);
-  assert.doesNotMatch(await readFile(path("livekit.production.yaml"), "utf8"), /^turn:/m);
+  const config = await readFile(path("livekit.production.yaml"), "utf8");
+  assert.doesNotMatch(config, /^turn:/m);
+  assert.match(config, /  udp_port: 7882\n  batch_io:\n    batch_size: 32\n    max_flush_interval: 1ms\n  use_external_ip: false/);
   const turn = {
     ...values,
     TURN_DOMAIN: "turn.example.test",

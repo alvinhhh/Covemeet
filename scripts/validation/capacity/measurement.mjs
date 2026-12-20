@@ -69,6 +69,55 @@ export function sampleIntervalMs(before, after, minimumMs) {
 // One VP8 frame per video sample, one 20 ms Opus packet per audio sample.
 const minimumRate = { video: 15 * 0.9, audio: 50 * 0.9 };
 
+// Report intervals have their own observation times, independent of snapshot
+// intervals. Missing, unchanged, or reset reports supply no delivery estimate.
+function receiverReportDelta(before, after, beforeMicros, afterMicros) {
+  const reports = [before, after].map((stream) => stream?.sfuReceiverReport);
+  const valid = (r) =>
+    r &&
+    Number.isSafeInteger(r.epoch) &&
+    r.epoch > 0 &&
+    Number.isSafeInteger(r.sampledMicros) &&
+    r.sampledMicros >= 0 &&
+    Number.isInteger(r.highestSequence) &&
+    r.highestSequence >= 0 &&
+    r.highestSequence <= 0xffffffff &&
+    Number.isInteger(r.cumulativeLost) &&
+    r.cumulativeLost >= -0x800000 &&
+    r.cumulativeLost <= 0x7fffff;
+  if (!reports.every(valid)) return null;
+  const [a, b] = reports;
+  if (
+    !Number.isSafeInteger(beforeMicros) ||
+    !Number.isSafeInteger(afterMicros) ||
+    a.sampledMicros > beforeMicros ||
+    b.sampledMicros <= beforeMicros ||
+    b.sampledMicros > afterMicros
+  )
+    return null;
+  const elapsedMicros = b.sampledMicros - a.sampledMicros;
+  const expectedPackets = (b.highestSequence - a.highestSequence) >>> 0;
+  if (
+    a.epoch !== b.epoch ||
+    elapsedMicros <= 0 ||
+    expectedPackets === 0 ||
+    expectedPackets >= 0x80000000
+  )
+    return null;
+  const lostPackets = b.cumulativeLost - a.cumulativeLost;
+  // Cumulative loss can decrease when late/duplicate packets arrive. A jump
+  // exceeding the report sequence interval is not interpretable as delivery.
+  if (Math.abs(lostPackets) > expectedPackets) return null;
+  const receivedPackets = expectedPackets - lostPackets;
+  return {
+    elapsedMs: elapsedMicros / 1000,
+    expectedPackets,
+    lostPackets,
+    receivedPackets,
+    receivedPacketsPerSec: (receivedPackets * 1e6) / elapsedMicros,
+  };
+}
+
 export function progress(before, after, peers, options) {
   const a = streams(before, peers, options),
     b = streams(after, peers, options);
@@ -177,13 +226,12 @@ export function progressDiagnostics(before, after, peers, options) {
     const values = rows.filter((row) => row.kind === kind);
     const sources = [...sourceIndices.values()]
       .map((source) => {
-        const provided = [before, after].map(
-          (snapshot) =>
-            snapshot.rows
-              .find((row) => row.id === source)
-              ?.providedStreams?.find((stream) => stream.kind === kind)
-              ?.samples,
+        const providedStreams = [before, after].map((snapshot) =>
+          snapshot.rows
+            .find((row) => row.id === source)
+            ?.providedStreams?.find((stream) => stream.kind === kind),
         );
+        const provided = providedStreams.map((stream) => stream?.samples);
         const validProvided =
           provided.every((n) => Number.isSafeInteger(n) && n >= 0) &&
           provided[1] >= provided[0];
@@ -194,6 +242,11 @@ export function progressDiagnostics(before, after, peers, options) {
           provided: validProvided
             ? { samples, samplesPerSec: (1000 * samples) / elapsedMs }
             : null,
+          sfuDelivery: receiverReportDelta(
+            ...providedStreams,
+            before.sampledMicros,
+            after.sampledMicros,
+          ),
         };
       })
       .sort(
@@ -233,8 +286,7 @@ export function progressDiagnostics(before, after, peers, options) {
   );
   return {
     elapsedMs,
-    evidence:
-      "SDK provider requests do not prove RTP transmission",
+    evidence: "SDK provider requests do not prove RTP transmission",
     kinds,
     receivers: receivers.slice(0, 8),
     omittedReceivers: Math.max(0, receivers.length - 8),

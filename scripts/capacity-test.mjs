@@ -1,5 +1,6 @@
 // All media and credentials stay on a fresh, internal Docker network.
 import assert from "node:assert/strict";
+import { rtcBatchIO } from "./production.mjs";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
@@ -206,7 +207,7 @@ async function start(name, image, options, args = [], env = {}) {
 async function prepare() {
   await mkdir(files);
   await mkdir(fixtures);
-  for (const file of ["run-profile.mjs", "measurement.mjs", "signaling.mjs"])
+  for (const file of ["run-profile.mjs", "measurement.mjs", "signaling.mjs", "worker-exit.mjs"])
     await copyFile(
       path.join(root, "scripts/validation/capacity", file),
       path.join(files, file),
@@ -435,6 +436,7 @@ try {
       "  advertise_internal_ip: true",
       "  tcp_port: 7881",
       "  udp_port: 7882",
+      ...rtcBatchIO,
       "  enable_loopback_candidate: false",
       // LiveKit otherwise advertises its public STUN defaults on a TLS-only relay.
       ...(tls ? ['  stun_servers: ["127.0.0.1:3478"]'] : []),

@@ -150,6 +150,57 @@ const snapshot = (n) => ({
     },
   ],
 });
+test("SFU delivery evidence uses report intervals and rejects missing, stale, reset reports", () => {
+  const before = snapshot(1),
+    after = snapshot(2);
+  before.sampledMicros = 2_000_000;
+  after.sampledMicros = 12_000_000;
+  const first = {
+    epoch: 1,
+    sampledMicros: 1_000_000,
+    highestSequence: 0xfffffff0,
+    cumulativeLost: -1,
+  };
+  const last = {
+    epoch: 1,
+    sampledMicros: 11_000_000,
+    highestSequence: 0x10,
+    cumulativeLost: 2,
+  };
+  const attach = (snapshot, report) => {
+    snapshot.rows[0].providedStreams = [
+      { kind: "audio", samples: 50, sfuReceiverReport: report },
+    ];
+  };
+  attach(before, first);
+  attach(after, last);
+  const delivery = () =>
+    progressDiagnostics(before, after, peers, { elapsedMs: 10000 }).kinds.audio
+      .sources[0].sfuDelivery;
+  assert.deepEqual(delivery(), {
+    elapsedMs: 10000,
+    expectedPackets: 32,
+    lostPackets: 3,
+    receivedPackets: 29,
+    receivedPacketsPerSec: 2.9,
+  });
+  for (const report of [
+    null,
+    first,
+    { ...last, epoch: 2 },
+    { ...last, sampledMicros: 1_500_000 },
+    { ...last, highestSequence: 0xffffffef },
+    { ...last, cumulativeLost: 0x7fffff },
+    { ...last, sampledMicros: 13_000_000 },
+  ]) {
+    attach(after, report);
+    assert.equal(delivery(), null);
+  }
+  attach(after, { ...last, cumulativeLost: -2 });
+  assert.equal(delivery().receivedPackets, 33);
+  assert(!JSON.stringify(delivery()).includes("publisher"));
+});
+
 test("both halves require actual per-source packet, byte and complete-sample progress", () => {
   for (const [a, b] of [
     [1, 2],

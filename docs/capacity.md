@@ -8,7 +8,7 @@ Use these tests on a separate machine before picking a room size. They run the s
 | `meeting` | 9 | 91 | Each receiver gets all nine videos and audio tracks. |
 | `webinar` | 1 | 1,000 | Each viewer gets the presenter’s video and audio. |
 
-Publishers send a 320×180 VP8 video at 15 fps and a mono Opus track. Only receivers subscribe. The clients join through the API and signaling gateway, then assemble media samples without decoding or rendering them. The run checks the room roster, DTLS state and each expected stream. Packet, byte and sample counts must all advance in each half of every observation window. The worker timestamps each snapshot on its monotonic clock before sending the result. The final window lasts at least 30 seconds.
+Publishers send a 320×180 VP8 video at 15 fps and a mono Opus track. Only receivers subscribe. The production and capacity configurations both batch up to 32 UDP writes, with a 1 ms flush interval. The clients join through the API and signaling gateway, then assemble media samples without decoding or rendering them. The run checks the room roster, DTLS state and each expected stream. Packet, byte and sample counts must all advance in each half of every observation window. The worker timestamps each snapshot on its monotonic clock before sending the result. The final window lasts at least 30 seconds.
 
 ## Run a profile
 
@@ -49,7 +49,8 @@ Each run prints its directory under `test-results/capacity/`.
 
 - `summary.json` records the image IDs, service resource samples, last successful step and cleanup. Require a successful exit, `status: passed`, the final peer count and all three cleanup flags.
 - `report.json` includes stream counts, minimum samples per stream, packet gaps, database writes and worker resource use. Each step also has raw counter snapshots. Gaps can include late or out-of-order packets.
-- On a failed media check, look in `residualStage.mediaDiagnostics`. Compare the slowest receivers with the source’s sample provider. A healthy provider rate means the SDK requested samples on time. It cannot confirm that those samples reached the network.
+- On a failed media check, look in `residualStage.mediaDiagnostics`. Compare the sample requests (`provided`), LiveKit’s RTCP receiver reports (`sfuDelivery`) and the rates seen by subscribers. The RTCP estimate uses its own reporting interval and is unavailable if the reports are stale or missing.
+- If the client process exits early, check `residualStage.workerExit` for the exit code, signal and failure category. The report omits raw stderr because it can contain session information.
 - `hostEnd` measures closure after the last observation. The API must immediately reject new joins and media grants. A pending response gives the server the rest of the 15-second window to finish cleanup. Signaling must close, both the host and PostgreSQL must report completion, and LiveKit must report no room before the fixture disconnects any clients. Receivers must then observe a full second without another audio or video packet within the same deadline. `roomDeletions` records each LiveKit response category and duration.
 - A stop can mean that the test machine ran out of headroom. Inspect `stop`, `error` and the last stage before drawing conclusions. The API and generated clients share a CPU and memory budget. The runner stops on sustained CPU saturation, high memory use, rapid projected growth or a database directory reaching 3.5 GiB.
 - If cleanup fails, inspect the matching Docker resources by their exact run label. Remove only the resources for the failed run. Keep the reports private.

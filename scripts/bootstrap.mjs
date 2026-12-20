@@ -5,7 +5,7 @@ import { isIP } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, parseEnv } from "node:util";
-import { configureProduction, productionTemplate } from "./production.mjs";
+import { configureProduction, productionTemplate, rtcBatchIO } from "./production.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { values: options } = parseArgs({
@@ -94,7 +94,7 @@ for (const directory of [
   await chmod(location, 0o700);
 }
 const quote = JSON.stringify;
-const livekit = `# Generated from .env. Do not commit.\nport: 7880\nbind_addresses:\n  - 0.0.0.0\nrtc:\n  tcp_port: 7881\n  udp_port: 7882\n  use_external_ip: false\n  node_ip: ${quote(env.LIVEKIT_NODE_IP)}\n  advertise_internal_ip: ${!production}\n  enable_loopback_candidate: ${!production}\nredis:\n  address: redis:6379\n  password: ${quote(env.REDIS_PASSWORD)}\nkeys:\n  ${quote(env.LIVEKIT_API_KEY)}: ${quote(env.LIVEKIT_API_SECRET)}\nlogging:\n  level: warn\n`;
+const livekit = `# Generated from .env. Do not commit.\nport: 7880\nbind_addresses:\n  - 0.0.0.0\nrtc:\n  tcp_port: 7881\n  udp_port: 7882\n${production ? rtcBatchIO.join("\n") + "\n" : ""}  use_external_ip: false\n  node_ip: ${quote(env.LIVEKIT_NODE_IP)}\n  advertise_internal_ip: ${!production}\n  enable_loopback_candidate: ${!production}\nredis:\n  address: redis:6379\n  password: ${quote(env.REDIS_PASSWORD)}\nkeys:\n  ${quote(env.LIVEKIT_API_KEY)}: ${quote(env.LIVEKIT_API_SECRET)}\nlogging:\n  level: warn\n`;
 const configPath = resolve(root, `runtime/livekit${production ? ".production" : ""}.yaml`);
 const existingConfig = await lstat(configPath).catch((error) => {
   if (error.code !== "ENOENT") throw error;
