@@ -875,6 +875,38 @@ function canRequestAdmission(state: MeetingState) {
   );
 }
 
+// Keep action errors visible through successful background polls.
+function MeetingAction({
+  label,
+  run,
+}: {
+  label: string;
+  run: () => Promise<void>;
+}) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  async function submit() {
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      await run();
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <>
+      {error && <Notice>{error}</Notice>}
+      <Button disabled={pending} onClick={submit}>
+        {label}
+      </Button>
+    </>
+  );
+}
+
 function Meeting({
   code,
   hostEntry,
@@ -1026,21 +1058,16 @@ function Meeting({
           state.me.status === "left" &&
           !state.meeting.ended &&
           config.edition === "self-hosted" && (
-            <Button
-              onClick={async () => {
-                try {
-                  await api(meetingPath(code, "/host-return"), {
-                    expectedRevision: state.meeting.controlRevision ?? 0,
-                  });
-                  setError("");
-                  setRefresh((v) => v + 1);
-                } catch (e) {
-                  setError(messageOf(e));
-                }
+            <MeetingAction
+              key={state.me.id}
+              label="Return as host"
+              run={async () => {
+                await api(meetingPath(code, "/host-return"), {
+                  expectedRevision: state.meeting.controlRevision ?? 0,
+                });
+                setRefresh((v) => v + 1);
               }}
-            >
-              Return as host
-            </Button>
+            />
           )}
         {state.me.enforcementPending && !state.meeting.ended && (
           <Notice kind="info">Meeting connections are still closing.</Notice>
@@ -1082,18 +1109,14 @@ function Meeting({
           setInputDevices={setInputDevices}
         />
         {error && <Notice>{error}</Notice>}
-        <Button
-          onClick={async () => {
-            try {
-              await api(meetingPath(code, "/leave"), {});
-              navigate("/");
-            } catch (e) {
-              setError(messageOf(e));
-            }
+        <MeetingAction
+          key={state.me.id}
+          label="Leave waiting room"
+          run={async () => {
+            await api(meetingPath(code, "/leave"), {});
+            navigate("/");
           }}
-        >
-          Leave waiting room
-        </Button>
+        />
       </Center>
     );
   return (
@@ -1467,7 +1490,8 @@ function Conference({
     const controller = new AbortController();
     retryMediaGrant(
       (signal) => api<{ token: string; url: string }>(
-        meetingPath(code, "/media"), {}, undefined, signal,
+        // Keep all three attempts and backoff within 30 seconds.
+        meetingPath(code, "/media"), {}, undefined, signal, 6500,
       ),
       controller.signal,
     )

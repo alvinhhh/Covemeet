@@ -1,4 +1,4 @@
-import { ApiError } from "./api";
+import { ApiError, ApiTransportError } from "./api";
 
 export const JOIN_ATTEMPTS = 4;
 const MAX_DELAY_MS = 5000;
@@ -61,7 +61,7 @@ export async function retryMediaGrant<T>(
       if (retry >= 2) throw error;
       const transient = error instanceof ApiError
         ? [429, 502, 503, 504].includes(error.status)
-        : error instanceof TypeError;
+        : error instanceof TypeError || error instanceof ApiTransportError;
       if (!transient) throw error;
       const base = 500 * 2 ** retry;
       const retryAfter = error instanceof ApiError ? error.retryAfterMs ?? 0 : 0;

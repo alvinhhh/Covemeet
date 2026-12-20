@@ -383,8 +383,27 @@ test(
       assert.equal(waitingMedia.status, 403);
       assert.equal(waitingMedia.data.error, "Media is unavailable in this room");
       checks.push("locked join and waiting media requests return 403");
+      stage = "waiting room action failure";
+      const leaveError = "Could not leave the waiting room";
+      const notice = guest.getByText(leaveError, { exact: true });
+      await guest.route(
+        new URL(path("/leave"), base).href,
+        (route) => route.fulfill({ status: 503, json: { error: leaveError } }),
+        { times: 1 },
+      );
+      await guest.getByRole("button", { name: "Leave waiting room" }).click();
+      await notice.waitFor();
+      // The second poll starts only after the first has been processed.
+      for (let i = 0; i < 2; i++) {
+        await guest.waitForResponse(
+          (response) => response.url() === stateUrl && response.ok(),
+        );
+      }
+      assert.ok(await notice.isVisible(), "state refresh cleared the leave error");
       stage = "host readmission";
       await admit();
+      await notice.waitFor({ state: "detached" });
+      checks.push("failed leave stays visible until admission");
       const returned = (await pageRequest(guest, "GET", "/state")).data;
       assert.equal(returned.me.id, waiting.me.id);
       assert.equal(returned.me.role, "participant");

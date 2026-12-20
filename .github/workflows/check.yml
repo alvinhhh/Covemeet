@@ -134,7 +134,9 @@ jobs:
             node scripts/browser-rejoin-test.mjs
       - name: Install Playwright Firefox
         timeout-minutes: 5
-        run: node scripts/validation/node_modules/playwright-core/cli.js install --with-deps firefox
+        run: |
+          node scripts/validation/node_modules/playwright-core/cli.js install --with-deps firefox
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
       - name: Chrome and Firefox video, audio and reconnect through TURN
         timeout-minutes: 15
         run: |
@@ -142,6 +144,13 @@ jobs:
           export BROWSER_TRANSPORT_LIVEKIT_IMAGE="$(docker image inspect covemeet-livekit:local --format '{{.Id}}')"
           export BROWSER_TRANSPORT_POSTGRES_IMAGE="$(docker image inspect covemeet-postgres:17.12-alpine3.24 --format '{{.Id}}')"
           BROWSER_EXECUTABLE="$(command -v google-chrome || command -v chromium)" node scripts/browser-transport-test.mjs
+          # Firefox needs an audio clock even when the generated stream is muted.
+          # Use only a null sink, with no physical inputs or outputs.
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          pulseaudio -n --daemonize=yes --exit-idle-time=-1 \
+            --load=module-native-protocol-unix --load="module-null-sink sink_name=fixture"
+          trap 'pulseaudio --kill' EXIT
+          test "$(pactl get-default-sink)" = fixture
           BROWSER_ENGINE=firefox node scripts/browser-transport-test.mjs
       - name: Browser regression evidence
         if: always()

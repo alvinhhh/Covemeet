@@ -245,14 +245,16 @@ async function context() {
             gain.gain.value = 0.15;
             // No connection to AudioContext.destination or any speaker output exists.
             oscillator.connect(gain).connect(destination);
-            oscillator.start();
-            await audio.resume();
-            tracks.push(...destination.stream.getAudioTracks());
             sources.push(() => {
               oscillator.stop();
               destination.stream.getTracks().forEach((t) => t.stop());
               void audio.close();
             });
+            oscillator.start();
+            state.audioContext = audio.state;
+            audio.onstatechange = () => { state.audioContext = audio.state; };
+            await audio.resume();
+            tracks.push(...destination.stream.getAudioTracks());
           }
           if (!tracks.length)
             throw new DOMException(
@@ -802,7 +804,9 @@ try {
   const grantUrl = new URL(endpoint("/media"), base).href;
   let guestGrants = 0;
   await guest.route(grantUrl, (route) => {
-    if (++guestGrants > 1) return route.fallback();
+    if (++guestGrants === 2)
+      return route.fulfill({ status: 200, contentType: "application/json", body: '{"token":' });
+    if (guestGrants > 2) return route.fallback();
     return route.fulfill({
       status: 503,
       headers: { "Retry-After": "1" },
@@ -837,7 +841,7 @@ try {
   report.stage = "connected relay transport and synthetic cameras";
   await Promise.all([connected(host, "host"), connected(guest, "guest")]);
   await guest.unroute(grantUrl);
-  assert.equal(guestGrants, 2);
+  assert.equal(guestGrants, 3);
   report.checks.push("guest recovers from a temporary media outage without rejoining or another admission");
   report.samples.afterConnected = {
     host: await sample(host),

@@ -182,6 +182,53 @@ test("a hung meeting request times out, including after headers arrive", async (
   assert.equal(requests, 2);
 });
 
+test("media reconnect recovers a truncated grant and a timed out request", async (t) => {
+  let deadline: AbortController;
+  t.mock.method(AbortSignal, "timeout", () => {
+    deadline = new AbortController();
+    return deadline.signal;
+  });
+  let attempts = 0;
+  t.mock.method(globalThis, "fetch", async (_url, init: RequestInit) => {
+    if (++attempts === 1) return new Response('{"token":');
+    if (attempts === 2) {
+      deadline.abort(new DOMException("deadline", "TimeoutError"));
+      init.signal!.throwIfAborted();
+    }
+    return Response.json({ token: "fresh" });
+  });
+  const result = await retryMediaGrant(
+    (owner) => api("/meetings/TEST/media", {}, undefined, owner),
+    signal(),
+    async () => {},
+  );
+  assert.deepEqual(result, { token: "fresh" });
+  assert.equal(attempts, 3);
+});
+
+test("a timeout reading a media denial never retries the request", async (t) => {
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  const request = t.mock.method(globalThis, "fetch", async () => ({
+    ok: false,
+    status: 403,
+    headers: new Headers(),
+    async json() {
+      deadline.abort(new DOMException("deadline", "TimeoutError"));
+      throw deadline.signal.reason;
+    },
+  }));
+  await assert.rejects(
+    retryMediaGrant(
+      (owner) => api("/meetings/TEST/media", {}, undefined, owner),
+      signal(),
+      async () => assert.fail("must respect the denial"),
+    ),
+    { status: 403 },
+  );
+  assert.equal(request.mock.callCount(), 1);
+});
+
 test("losing a response never returns a false success or repeats a write", async (t) => {
   const request = t.mock.method(globalThis, "fetch", async () => new Response("{"));
   await assert.rejects(api("/meetings/TEST/end", {}), /incomplete/i);

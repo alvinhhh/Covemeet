@@ -170,6 +170,8 @@ export type RecordingArchive = {
   }[];
 };
 
+export class ApiTransportError extends Error {}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -197,11 +199,12 @@ export async function api<T>(
   body?: unknown,
   method?: string,
   signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<T> {
   // A pending fetch blocks the next poll and can leave meeting controls busy.
   // Bound the body read too. A timed-out write may already have committed.
   const verb = method ?? (body === undefined ? "GET" : "POST");
-  const deadline = AbortSignal.timeout(verb === "GET" ? 10000 : 30000);
+  const deadline = AbortSignal.timeout(timeoutMs ?? (verb === "GET" ? 10000 : 30000));
   const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   try {
     const response = await fetch(`/api${path}`, {
@@ -221,7 +224,8 @@ export async function api<T>(
     });
     if (!response.ok) {
       const data = await response.json().catch(() => null);
-      requestSignal.throwIfAborted();
+      // A stalled error body must not turn a known denial into a retry.
+      signal?.throwIfAborted();
       throw new ApiError(
         data?.error ?? `Request failed (${response.status}).`,
         response.status,
@@ -229,12 +233,13 @@ export async function api<T>(
       );
     }
     return await response.json().catch(() => {
-      throw new Error("The server response was incomplete.");
+      throw new ApiTransportError("The server response was incomplete.");
     });
   } catch (error) {
     signal?.throwIfAborted();
+    if (error instanceof ApiError) throw error;
     if (deadline.aborted)
-      throw new Error(verb === "GET"
+      throw new ApiTransportError(verb === "GET"
         ? "The request timed out."
         : "The request timed out. Check whether the change took effect before retrying.");
     throw error;
