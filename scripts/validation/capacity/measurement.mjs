@@ -1,4 +1,19 @@
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+
+export async function delayUntil(
+  deadlineMs,
+  { signal, now = () => performance.now(), sleep = delay } = {},
+) {
+  assert(Number.isFinite(deadlineMs), "Invalid monotonic deadline");
+  for (;;) {
+    signal?.throwIfAborted();
+    const remaining = deadlineMs - now();
+    if (remaining <= 0) return;
+    // A timer callback can arrive early. Recheck even fractional milliseconds.
+    await sleep(Math.ceil(remaining), undefined, { signal });
+  }
+}
 
 export function streams(snapshot, peers, { relayOnly = false } = {}) {
   const wanted = new Set(
@@ -51,6 +66,9 @@ export function sampleIntervalMs(before, after, minimumMs) {
   return elapsed;
 }
 
+// One VP8 frame per video sample, one 20 ms Opus packet per audio sample.
+const minimumRate = { video: 15 * 0.9, audio: 50 * 0.9 };
+
 export function progress(before, after, peers, options) {
   const a = streams(before, peers, options),
     b = streams(after, peers, options);
@@ -78,14 +96,12 @@ export function progress(before, after, peers, options) {
       totals[min] = Math.min(totals[min], value);
     }
     if (elapsed !== undefined) {
-      // One VP8 frame per video sample, one 20 ms Opus packet per audio sample.
       const rate = (1000 * (end.samples - start.samples)) / elapsed;
-      const minimum = start.kind === "video" ? 15 : 50;
       const field =
         start.kind === "video" ? "minVideoFps" : "minAudioSamplesPerSec";
       totals[field] = Math.min(totals[field] ?? Infinity, rate);
       assert(
-        rate >= minimum * 0.9,
+        rate >= minimumRate[start.kind],
         `${start.kind} below 90% of the source rate (${rate.toFixed(2)}/s)`,
       );
     }
@@ -95,6 +111,136 @@ export function progress(before, after, peers, options) {
   }
   return totals;
 }
+// Failure evidence contains fixture indices and numeric counters only. Source
+// agreement is receiver evidence, not proof of a sender or SFU fault.
+export function progressDiagnostics(before, after, peers, options) {
+  const a = streams(before, peers, options),
+    b = streams(after, peers, options),
+    elapsedMs = options?.elapsedMs;
+  assert(Number.isFinite(elapsedMs) && elapsedMs > 0);
+  const sourceIndices = new Map(
+    peers.filter((p) => p.publisher).map((p) => [p.identity, p.index]),
+  );
+  for (const peer of peers)
+    assert(Number.isSafeInteger(peer.index) && peer.index >= 0);
+  const rows = [];
+  for (const peer of before.rows) {
+    if (peer.publisher) continue;
+    for (const stream of peer.streams) {
+      const key = `${peer.id}:${stream.source}:${stream.kind}`;
+      const start = a.get(key),
+        end = b.get(key);
+      assert(start && end);
+      const row = {
+        subscriber: peer.id,
+        source: sourceIndices.get(stream.source),
+        kind: stream.kind,
+      };
+      for (const field of [
+        "samples",
+        "packets",
+        "bytes",
+        "unusablePacketGaps",
+      ]) {
+        row[field] = end[field] - start[field];
+        assert(row[field] >= 0);
+      }
+      row.samplesPerSec = (1000 * row.samples) / elapsedMs;
+      row.belowMinimum = row.samplesPerSec < minimumRate[row.kind];
+      rows.push(row);
+    }
+  }
+  const distribution = (values) => {
+    const rates = values.map((v) => v.samplesPerSec).sort((x, y) => x - y);
+    const quantile = (fraction) =>
+      rates[Math.floor((rates.length - 1) * fraction)];
+    return {
+      streams: values.length,
+      belowMinimum: values.filter((v) => v.belowMinimum).length,
+      unusablePacketGaps: values.reduce(
+        (sum, v) => sum + v.unusablePacketGaps,
+        0,
+      ),
+      ...(rates.length
+        ? {
+            min: rates[0],
+            p10: quantile(0.1),
+            median: quantile(0.5),
+            p90: quantile(0.9),
+            max: rates.at(-1),
+          }
+        : {}),
+    };
+  };
+  const kinds = {};
+  for (const kind of ["audio", "video"]) {
+    const values = rows.filter((row) => row.kind === kind);
+    const sources = [...sourceIndices.values()]
+      .map((source) => {
+        const provided = [before, after].map(
+          (snapshot) =>
+            snapshot.rows
+              .find((row) => row.id === source)
+              ?.providedStreams?.find((stream) => stream.kind === kind)
+              ?.samples,
+        );
+        const validProvided =
+          provided.every((n) => Number.isSafeInteger(n) && n >= 0) &&
+          provided[1] >= provided[0];
+        const samples = validProvided ? provided[1] - provided[0] : undefined;
+        return {
+          source,
+          ...distribution(values.filter((row) => row.source === source)),
+          provided: validProvided
+            ? { samples, samplesPerSec: (1000 * samples) / elapsedMs }
+            : null,
+        };
+      })
+      .sort(
+        (x, y) =>
+          y.belowMinimum - x.belowMinimum ||
+          (x.min ?? Infinity) - (y.min ?? Infinity) ||
+          x.source - y.source,
+      );
+    kinds[kind] = {
+      minimumSamplesPerSec: minimumRate[kind],
+      ...distribution(values),
+      worst: values
+        .sort(
+          (x, y) =>
+            x.samplesPerSec - y.samplesPerSec ||
+            x.subscriber - y.subscriber ||
+            x.source - y.source,
+        )
+        .slice(0, 8),
+      sources: sources.slice(0, 16),
+      omittedSources: Math.max(0, sources.length - 16),
+    };
+  }
+  const counts = new Map();
+  for (const { subscriber, belowMinimum } of rows) {
+    const receiver = counts.get(subscriber) ?? {
+      subscriber,
+      streams: 0,
+      belowMinimum: 0,
+    };
+    receiver.streams++;
+    if (belowMinimum) receiver.belowMinimum++;
+    counts.set(subscriber, receiver);
+  }
+  const receivers = [...counts.values()].sort(
+    (x, y) => y.belowMinimum - x.belowMinimum || x.subscriber - y.subscriber,
+  );
+  return {
+    elapsedMs,
+    evidence:
+      "SDK provider requests do not prove RTP transmission",
+    kinds,
+    receivers: receivers.slice(0, 8),
+    omittedReceivers: Math.max(0, receivers.length - 8),
+  };
+}
+
 export function projectedMemory(baseline, current, peers, target) {
   assert(peers > 0 && target >= peers);
   return baseline + Math.max(512 * 1024, (current - baseline) / peers) * target;

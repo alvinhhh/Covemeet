@@ -41,7 +41,7 @@ The meeting grows through 2, 10, 25, 50 and 100 people. The webinar starts with 
 
 At peak load each client fetches room state seven times per 15-second window. The runner staggers requests over two seconds and keeps at most 16 in flight. It checks session identity, attendee counts and audience privacy. See `statePoll` for each round’s timings.
 
-The test fails if any audio or video stream delivers less than 90% of its source rate in either half of a measurement. That means at least 13.5 video frames and 45 complete 20 ms audio samples per second. The 95th percentile response time for each poll round must stay below two seconds and the round must finish within one second of its scheduled end.
+The test fails if any audio or video stream delivers less than 90% of its source rate in either half of a measurement. The receiver allows five packets (100 ms) for audio reordering and counts missing packets as gaps. That means at least 13.5 video frames and 45 complete 20 ms audio samples per second. The 95th percentile response time for each poll round must stay below two seconds and the round must finish within one second of its scheduled end.
 
 ## Read the result
 
@@ -49,6 +49,7 @@ Each run prints its directory under `test-results/capacity/`.
 
 - `summary.json` records the image IDs, service resource samples, last successful step and cleanup. Require a successful exit, `status: passed`, the final peer count and all three cleanup flags.
 - `report.json` includes stream counts, minimum samples per stream, packet gaps, database writes and worker resource use. Each step also has raw counter snapshots. Gaps can include late or out-of-order packets.
+- On a failed media check, look in `residualStage.mediaDiagnostics`. Compare the slowest receivers with the source’s sample provider. A healthy provider rate means the SDK requested samples on time. It cannot confirm that those samples reached the network.
 - `hostEnd` measures closure after the last observation. The API must immediately reject new joins and media grants. A pending response gives the server the rest of the 15-second window to finish cleanup. Signaling must close, both the host and PostgreSQL must report completion, and LiveKit must report no room before the fixture disconnects any clients. Receivers must then observe a full second without another audio or video packet within the same deadline. `roomDeletions` records each LiveKit response category and duration.
 - A stop can mean that the test machine ran out of headroom. Inspect `stop`, `error` and the last stage before drawing conclusions. The API and generated clients share a CPU and memory budget. The runner stops on sustained CPU saturation, high memory use, rapid projected growth or a database directory reaching 3.5 GiB.
 - If cleanup fails, inspect the matching Docker resources by their exact run label. Remove only the resources for the failed run. Keep the reports private.

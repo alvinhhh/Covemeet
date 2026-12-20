@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pion/rtp"
 )
 
 func TestWorkerLifetimeIncludesShutdown(t *testing.T) {
@@ -127,7 +130,76 @@ func TestDeterministicSyntheticContainers(t *testing.T) {
 			t.Fatal("loop progress")
 		}
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := loop.NextSample(ctx); err == nil || loop.provided.Load() != 65 {
+		t.Fatal("provider count must include wraps and exclude cancelled requests")
+	}
 }
+func TestOpusDeliveryAtMeasurementBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		firstMissing, missing int
+	}{
+		{"single loss near end", 650, 1},
+		{"sustained loss below gate", 600, 79},
+		{"no loss across sequence wrap", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := counters{Kind: "audio"}
+			builder := sampleBuffer(s.Kind, 48000)
+			push := func(i int) {
+				builder.Push(&rtp.Packet{
+					Header:  rtp.Header{SequenceNumber: uint16(65000 + i), Timestamp: uint32(i * 960)},
+					Payload: []byte{0xf8, 0xff, 0xfe},
+				})
+				for packets := builder.PopPackets(); len(packets) > 0; packets = builder.PopPackets() {
+					s.add(packets)
+				}
+			}
+			for i := 0; i < 750; i++ {
+				if i < tc.firstMissing || i >= tc.firstMissing+tc.missing {
+					push(i)
+				}
+			}
+			want := uint64(750 - tc.missing)
+			if s.Samples != want || s.Packets != want || s.UnusablePacketGaps != uint64(tc.missing) {
+				t.Fatalf("got %d samples, %d packets and %d gaps", s.Samples, s.Packets, s.UnusablePacketGaps)
+			}
+		})
+	}
+}
+
+func TestVideoRequiresContiguousFragmentsAcrossWrap(t *testing.T) {
+	s := counters{Kind: "video"}
+	fragment := func(seq uint16) *rtp.Packet {
+		return &rtp.Packet{Header: rtp.Header{SequenceNumber: seq}, Payload: []byte{1}}
+	}
+	s.add(nil)
+	s.add([]*rtp.Packet{fragment(65535), fragment(0)})
+	s.add([]*rtp.Packet{fragment(1), fragment(3)})
+	s.add([]*rtp.Packet{fragment(4)})
+	if s.Samples != 2 || s.Packets != 3 || s.Bytes != 3 || s.UnusablePacketGaps != 3 {
+		t.Fatal("fragmented frame accounting is incorrect")
+	}
+}
+
+func TestOpusIgnoresLateDuplicateAndInvalidSamples(t *testing.T) {
+	s := counters{Kind: "audio"}
+	add := func(seq uint16, payload ...byte) {
+		s.add([]*rtp.Packet{{Header: rtp.Header{SequenceNumber: seq}, Payload: payload}})
+	}
+	add(12, 0xf8, 0xff, 0xfe)
+	add(12, 0xf8, 0xff, 0xfe)
+	add(11, 0xf8, 0xff, 0xfe)
+	add(13)
+	add(14, 0xf0, 0xff, 0xfe) // 10 ms
+	add(15, 0xf8, 0xff, 0xfe)
+	if s.Samples != 2 || s.Packets != 2 || s.Bytes != 6 || s.UnusablePacketGaps != 2 {
+		t.Fatal("audio counters credit late, duplicate or invalid data")
+	}
+}
+
 func TestMalformedVideoIsRejectedBeforeAllocation(t *testing.T) {
 	for _, modify := range []func([]byte){func(v []byte) { copy(v[8:12], "H264") }, func(v []byte) { v[12] = 0 }, func(v []byte) { binary.LittleEndian.PutUint32(v[16:20], 0) }, func(v []byte) { binary.LittleEndian.PutUint32(v[32:36], 0xffffffff) }, func(v []byte) { v[44] = 1 }, func(v []byte) { binary.LittleEndian.PutUint64(v[36:44], 99) }} {
 		data := videoFixture(60)

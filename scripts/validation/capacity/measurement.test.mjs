@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   streams,
   progress,
+  progressDiagnostics,
   sampleIntervalMs,
+  delayUntil,
   projectedMemory,
   validateTURNConfiguration,
   parseCgroupCPU,
@@ -32,6 +34,7 @@ test("post-end silence requires stable packet counts across all peers for a full
     { received: 0 },
     { received: 19001 },
     { received: 18999 },
+    { sampledMicros: 1000000 },
     { sampledMicros: 999999 },
   ])
     assert.throws(() =>
@@ -182,6 +185,173 @@ test("one degraded stream fails the window even when all counters increase", () 
   assert.throws(() => check(500, 150, 12000), /below/);
   assert.throws(() => check(500, 150, 0));
 });
+test("failure diagnostics distinguish shared source degradation from one receiver and omit identities", () => {
+  const fixturePeers = [
+    ...peers,
+    { index: 2, publisher: true, identity: "other-private-source" },
+    { index: 3, publisher: false, identity: "other-private-subscriber" },
+  ];
+  const make = (last) => ({
+    rows: fixturePeers.map((peer) => ({
+      id: peer.index,
+      publisher: peer.publisher,
+      privateToken: "must-never-appear",
+      ...(peer.publisher
+        ? {
+            providedStreams: ["audio", "video"].map((kind) => ({
+              kind,
+              samples:
+                10 +
+                (last
+                  ? kind === "audio"
+                    ? peer.index === 0
+                      ? 400
+                      : 500
+                    : 150
+                  : 0),
+            })),
+          }
+        : {}),
+      streams: peer.publisher
+        ? []
+        : fixturePeers
+            .filter((p) => p.publisher)
+            .flatMap((source) =>
+              ["audio", "video"].map((kind) => ({
+                ...snapshot(1).rows[1].streams[0],
+                source: source.identity,
+                kind,
+                samples:
+                  10 +
+                  (last
+                    ? kind === "video"
+                      ? 150
+                      : source.index === 0
+                        ? 400
+                        : peer.index === 3
+                          ? 440
+                          : 500
+                    : 0),
+                packets: last ? 1000 : 10,
+                bytes: last ? 10000 : 10,
+                unusablePacketGaps:
+                  last && peer.index === 3 && source.index === 2 ? 2 : 0,
+              })),
+            ),
+    })),
+  });
+  const before = make(false),
+    after = make(true);
+  assert.throws(
+    () => progress(before, after, fixturePeers, { elapsedMs: 10000 }),
+    /audio below/,
+  );
+  const result = progressDiagnostics(before, after, fixturePeers, {
+    elapsedMs: 10000,
+  });
+  assert.equal(result.kinds.audio.streams, 4);
+  assert.equal(result.kinds.audio.belowMinimum, 3);
+  assert.equal(result.kinds.audio.min, 40);
+  assert.equal(result.kinds.audio.max, 50);
+  assert.equal(result.kinds.audio.sources[0].belowMinimum, 2);
+  assert.equal(result.kinds.audio.sources[0].provided.samplesPerSec, 40);
+  assert.equal(result.kinds.audio.sources[1].belowMinimum, 1);
+  assert.equal(result.kinds.audio.sources[1].provided.samplesPerSec, 50);
+  assert.equal(result.kinds.audio.worst[0].subscriber, 1);
+  assert.equal(result.kinds.audio.unusablePacketGaps, 2);
+  assert.equal(result.kinds.video.belowMinimum, 0);
+  assert.equal(result.receivers[0].subscriber, 3);
+  assert.equal(result.receivers[0].belowMinimum, 2);
+  const encoded = JSON.stringify(result);
+  for (const secret of [
+    "publisher",
+    "other-private-source",
+    "other-private-subscriber",
+    "must-never-appear",
+    "privateToken",
+  ])
+    assert(!encoded.includes(secret));
+  assert.match(result.evidence, /do not prove RTP/);
+  delete before.rows[0].providedStreams;
+  assert.equal(
+    progressDiagnostics(before, after, fixturePeers, { elapsedMs: 10000 }).kinds
+      .audio.sources[0].provided,
+    null,
+  );
+});
+
+test("failure diagnostics bound retained rows and reject malformed counter evidence", () => {
+  const fixturePeers = [
+    peers[0],
+    ...Array.from({ length: 25 }, (_, n) => ({
+      index: n + 1,
+      publisher: false,
+      identity: `private-${n}`,
+    })),
+  ];
+  const make = (n) => ({
+    rows: [
+      snapshot(n).rows[0],
+      ...fixturePeers
+        .slice(1)
+        .map((p) => ({ ...structuredClone(snapshot(n).rows[1]), id: p.index })),
+    ],
+  });
+  const before = make(1),
+    after = make(101);
+  const result = progressDiagnostics(before, after, fixturePeers, {
+    elapsedMs: 10000,
+  });
+  assert.equal(result.kinds.audio.worst.length, 8);
+  assert.equal(result.receivers.length, 8);
+  assert.equal(result.omittedReceivers, 17);
+  assert.equal(result.kinds.audio.sources[0].provided, null);
+  assert.throws(() =>
+    progressDiagnostics(before, after, fixturePeers, { elapsedMs: 0 }),
+  );
+  after.rows[1].streams[0].samples = 1;
+  assert.throws(() =>
+    progressDiagnostics(before, after, fixturePeers, { elapsedMs: 10000 }),
+  );
+});
+
+test("failure diagnostics retain at most sixteen source groups", () => {
+  const publishers = Array.from({ length: 17 }, (_, index) => ({
+    index,
+    publisher: true,
+    identity: `private-source-${index}`,
+  }));
+  const fixturePeers = [
+    ...publishers,
+    { index: 17, publisher: false, identity: "private-receiver" },
+  ];
+  const make = (n) => ({
+    rows: [
+      ...publishers.map((peer) => ({
+        id: peer.index,
+        publisher: true,
+        streams: [],
+      })),
+      {
+        id: 17,
+        publisher: false,
+        streams: publishers.flatMap((peer) =>
+          snapshot(n).rows[1].streams.map((stream) => ({
+            ...stream,
+            source: peer.identity,
+          })),
+        ),
+      },
+    ],
+  });
+  const result = progressDiagnostics(make(1), make(101), fixturePeers, {
+    elapsedMs: 10000,
+  });
+  assert.equal(result.kinds.audio.sources.length, 16);
+  assert.equal(result.kinds.audio.omittedSources, 1);
+  assert.equal(result.kinds.audio.streams, 17);
+  assert(!JSON.stringify(result).includes("private-"));
+});
 test("connection counts, foreign sources, missing DTLS and duplicate/missing peers cannot pass", () => {
   for (const mutate of [
     (v) => {
@@ -309,4 +479,79 @@ test("media windows use the worker clock and reject short or stale measurements"
   assert.throws(() => sampleIntervalMs(next, first, 5000), /out-of-order/);
   assert.throws(() => sampleIntervalMs(first, first, 5000), /out-of-order/);
   assert.throws(() => sampleIntervalMs(first, {}, 5000), /Missing/);
+  assert.equal(
+    sampleIntervalMs(first, { sampledMicros: 15040000 }, 15000),
+    15000,
+  );
+  assert.throws(
+    () => sampleIntervalMs(first, { sampledMicros: 15039999 }, 15000),
+    /too short/,
+  );
+});
+
+test("observation and drain deadlines recheck early callbacks through the final fractional millisecond", async () => {
+  for (const windowMs of [5000, 15000, 1000]) {
+    let current = 0.125;
+    const before = { sampledMicros: current * 1000 };
+    const waits = [];
+    await delayUntil(current + windowMs, {
+      now: () => current,
+      sleep: async (ms) => {
+        waits.push(ms);
+        current += ms - 0.75;
+      },
+    });
+    assert.deepEqual(waits, [windowMs, 1, 1, 1]);
+    assert.equal(
+      sampleIntervalMs(before, { sampledMicros: current * 1000 }, windowMs),
+      windowMs,
+    );
+  }
+});
+
+test("a deadline does not add another delay when work or a timer has already passed it", async () => {
+  const waits = [];
+  let current = 20.125;
+  const options = {
+    now: () => current,
+    sleep: async (ms) => {
+      waits.push(ms);
+      current += ms + 10;
+    },
+  };
+  await delayUntil(20, options);
+  assert.deepEqual(waits, []);
+  await delayUntil(20.25, options);
+  assert.deepEqual(waits, [1]);
+  assert.equal(current, 31.125);
+});
+
+test("deadline cancellation is checked before waiting and after an early callback", async () => {
+  const failure = new Error("measurement cancelled");
+  const alreadyAborted = new AbortController();
+  alreadyAborted.abort(failure);
+  await assert.rejects(
+    delayUntil(0, {
+      signal: alreadyAborted.signal,
+      now: () => 1,
+      sleep: () => assert.fail("cancelled deadline must not sleep"),
+    }),
+    (error) => error === failure,
+  );
+  const controller = new AbortController();
+  let calls = 0;
+  await assert.rejects(
+    delayUntil(1, {
+      signal: controller.signal,
+      now: () => 0.125,
+      sleep: async (ms, value, { signal }) => {
+        assert.equal(signal, controller.signal);
+        assert.equal(ms, 1);
+        calls++;
+        controller.abort(failure);
+      },
+    }),
+    (error) => error === failure,
+  );
+  assert.equal(calls, 1);
 });

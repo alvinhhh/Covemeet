@@ -60,21 +60,22 @@ type peer struct {
 	publisher bool
 	mu        sync.Mutex
 	streams   map[string]*counters
+	providers map[string]*looper
 	received  atomic.Uint64
 }
 type looper struct {
 	lksdk.BaseSampleProvider
-	samples []media.Sample
-	index   int
+	samples  []media.Sample
+	provided atomic.Uint64
 }
 
 func (l *looper) NextSample(ctx context.Context) (media.Sample, error) {
 	if ctx.Err() != nil {
 		return media.Sample{}, ctx.Err()
 	}
-	sample := l.samples[l.index%len(l.samples)]
-	l.index++
-	return sample, nil
+	// Count samples requested by the SDK, independently of downstream delivery.
+	index := l.provided.Add(1) - 1
+	return l.samples[index%uint64(len(l.samples))], nil
 }
 
 const maxFixtureBytes = 4 << 20
@@ -218,15 +219,56 @@ func processResource(start time.Time) (map[string]any, error) {
 	runtime.ReadMemStats(&memory)
 	return map[string]any{"type": "resource", "wallMicros": time.Since(start).Microseconds(), "cpuMicros": usage.Utime.Sec*1000000 + int64(usage.Utime.Usec) + usage.Stime.Sec*1000000 + int64(usage.Stime.Usec), "maxRSSBytes": usage.Maxrss * 1024, "goHeapBytes": memory.HeapAlloc, "goroutines": runtime.NumGoroutine()}, nil
 }
+func sampleBuffer(kind string, clockRate uint32) *samplebuilder.SampleBuilder {
+	// A single missing packet must not queue two seconds of complete Opus
+	// samples. Allow five 20 ms packets for reordering and retain the gap.
+	if kind == "audio" {
+		return samplebuilder.New(5, &codecs.OpusPacket{}, clockRate)
+	}
+	return samplebuilder.New(100, &codecs.VP8Packet{}, clockRate)
+}
+
+func (s *counters) add(packets []*rtp.Packet) {
+	if len(packets) == 0 {
+		return
+	}
+	if s.Kind == "audio" {
+		if len(packets) != 1 {
+			return
+		}
+		duration, err := oggreader.ParsePacketDuration(packets[0].Payload)
+		if err != nil || duration != 20*time.Millisecond {
+			return
+		}
+	}
+	for i := 1; i < len(packets); i++ {
+		if packets[i].SequenceNumber != packets[i-1].SequenceNumber+1 {
+			return
+		}
+	}
+	if s.started {
+		delta := packets[0].SequenceNumber - s.last
+		if delta == 0 || delta >= 0x8000 {
+			return
+		}
+		s.UnusablePacketGaps += uint64(delta - 1)
+	}
+	for _, packet := range packets {
+		s.last = packet.SequenceNumber
+		s.started = true
+		s.Packets++
+		s.Bytes += uint64(len(packet.Payload))
+	}
+	s.Samples++
+}
+
 func readRTP(ctx context.Context, p *peer, track *webrtc.TrackRemote, publication *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 	kind := "video"
-	var depacketizer rtp.Depacketizer = &codecs.VP8Packet{}
 	if track.Kind() == webrtc.RTPCodecTypeAudio {
 		if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeOpus) {
 			return
 		}
 		kind = "audio"
-		depacketizer = &codecs.OpusPacket{}
 	} else if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeVP8) {
 		return
 	}
@@ -239,7 +281,7 @@ func readRTP(ctx context.Context, p *peer, track *webrtc.TrackRemote, publicatio
 	s := &counters{Source: rp.Identity(), Kind: kind, publication: publication}
 	p.streams[key] = s
 	p.mu.Unlock()
-	builder := samplebuilder.New(100, depacketizer, track.Codec().ClockRate)
+	builder := sampleBuffer(kind, track.Codec().ClockRate)
 	for ctx.Err() == nil {
 		packet, _, err := track.ReadRTP()
 		if err != nil {
@@ -253,19 +295,7 @@ func readRTP(ctx context.Context, p *peer, track *webrtc.TrackRemote, publicatio
 				break
 			}
 			p.mu.Lock()
-			for _, packet := range packets {
-				if s.started {
-					delta := uint16(packet.SequenceNumber - s.last)
-					if delta > 0 && delta < 0x8000 {
-						s.UnusablePacketGaps += uint64(delta - 1)
-					}
-				}
-				s.last = packet.SequenceNumber
-				s.started = true
-				s.Packets++
-				s.Bytes += uint64(len(packet.Payload))
-			}
-			s.Samples++
+			s.add(packets)
 			p.mu.Unlock()
 		}
 	}
@@ -439,10 +469,17 @@ loop:
 								fail("publish-track")
 								return
 							}
-							if err = track.StartWrite(&looper{samples: spec.samples}, nil); err != nil {
+							provider := &looper{samples: spec.samples}
+							if err = track.StartWrite(provider, nil); err != nil {
 								fail("publish-writer")
 								return
 							}
+							p.mu.Lock()
+							if p.providers == nil {
+								p.providers = make(map[string]*looper, 2)
+							}
+							p.providers[track.Kind().String()] = provider
+							p.mu.Unlock()
 							if _, err = p.room.LocalParticipant.PublishTrack(track, &lksdk.TrackPublicationOptions{Name: spec.name, Source: spec.source, VideoWidth: 320, VideoHeight: 180}); err != nil {
 								fail("publish-failed")
 								return
@@ -460,12 +497,22 @@ loop:
 					p.mu.Lock()
 					streams := make([]counters, 0, len(p.streams))
 					for _, s := range p.streams {
-						// Read the current DTLS and ICE state once per measurement.
-						transport(s)
 						streams = append(streams, *s)
 					}
+					row := map[string]any{"id": p.id, "publisher": p.publisher, "streams": streams}
+					if p.publisher {
+						var provided []map[string]any
+						for kind, provider := range p.providers {
+							provided = append(provided, map[string]any{"kind": kind, "samples": provider.provided.Load()})
+						}
+						row["providedStreams"] = provided
+					}
 					p.mu.Unlock()
-					rows = append(rows, map[string]any{"id": p.id, "publisher": p.publisher, "streams": streams})
+					// Inspect the transport on the copies without blocking RTP readers.
+					for i := range streams {
+						transport(&streams[i])
+					}
+					rows = append(rows, row)
 				}
 				peersMu.Unlock()
 				var memory runtime.MemStats

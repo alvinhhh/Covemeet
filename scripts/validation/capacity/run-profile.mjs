@@ -12,7 +12,9 @@ import { trackSignaling } from "./signaling.mjs";
 import {
   streams as streamValues,
   progress as mediaProgress,
+  progressDiagnostics,
   sampleIntervalMs,
+  delayUntil,
   projectedMemory,
   validateTURNConfiguration,
   parseCgroupCPU,
@@ -441,8 +443,7 @@ async function observe(halfMs, polls) {
   const start = performance.now();
   if (polls) {
     for (let i = 0; i < Math.floor(halfMs / 2000); i++) {
-      const wait = start + i * 2000 - performance.now();
-      if (wait > 0) await delay(wait, undefined, { signal: abort.signal });
+      await delayUntil(start + i * 2000, { signal: abort.signal });
       const result = await pollRoom();
       polls.push(result);
       assert(result.sessions === peers.length);
@@ -456,9 +457,7 @@ async function observe(halfMs, polls) {
       );
     }
   }
-  const remaining = start + halfMs - performance.now();
-  if (remaining > 0)
-    await delay(Math.ceil(remaining), undefined, { signal: abort.signal });
+  await delayUntil(start + halfMs, { signal: abort.signal });
 }
 
 try {
@@ -710,6 +709,24 @@ try {
     );
     const firstHalfMs = sampleIntervalMs(first, midpoint, halfMs);
     const secondHalfMs = sampleIntervalMs(midpoint, last, halfMs);
+    const validateHalf = (before, after, elapsedMs, half) => {
+      try {
+        return mediaProgress(before, after, peers, { relayOnly, elapsedMs });
+      } catch (error) {
+        try {
+          activeStage.mediaDiagnostics = {
+            half,
+            ...progressDiagnostics(before, after, peers, {
+              relayOnly,
+              elapsedMs,
+            }),
+          };
+        } catch {
+          activeStage.mediaDiagnostics = { half, evidence: "unavailable" };
+        }
+        throw error;
+      }
+    };
     const stage = {
       totalPeers: peers.length,
       publishers: peers.filter((p) => p.publisher).length,
@@ -720,14 +737,8 @@ try {
       configuredMinimumMs: halfMs * 2,
       serverParticipants: serverPeers.length,
       snapshotFile,
-      firstHalf: mediaProgress(first, midpoint, peers, {
-        relayOnly,
-        elapsedMs: firstHalfMs,
-      }),
-      secondHalf: mediaProgress(midpoint, last, peers, {
-        relayOnly,
-        elapsedMs: secondHalfMs,
-      }),
+      firstHalf: validateHalf(first, midpoint, firstHalfMs, "first"),
+      secondHalf: validateHalf(midpoint, last, secondHalfMs, "second"),
       statePoll,
       resource: await resource(),
       status: "passed",
@@ -822,7 +833,7 @@ try {
     );
     const drain = () => workerCall({ type: "drain", id: ++sequence });
     const first = await drain();
-    await delay(1005, undefined, { signal: abort.signal });
+    await delayUntil(performance.now() + 1000, { signal: abort.signal });
     activeStage.mediaQuietMs = verifyMediaStopped(
       first,
       await drain(),
