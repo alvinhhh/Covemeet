@@ -135,6 +135,7 @@ async function context() {
           physicalDeviceCalls: 0,
           relayConfigurations: 0,
           issuedRelayUrls: 0,
+          ice: [],
         };
       const NativePeer = window.RTCPeerConnection;
       function relayOnly(config = {}) {
@@ -161,6 +162,25 @@ async function context() {
         constructor(config, constraints) {
           super(relayOnly(config), constraints);
           peers.add(this);
+          // Keep diagnostics when failed connections close, without ICE URLs or addresses.
+          if (state.ice.length < 12) {
+            const ice = { candidates: {}, errors: [], states: [], gathering: [] };
+            state.ice.push(ice);
+            this.addEventListener("icecandidate", ({ candidate }) => {
+              if (!candidate) return;
+              const type = candidate.type ?? "unknown";
+              ice.candidates[type] = (ice.candidates[type] ?? 0) + 1;
+            });
+            this.addEventListener("icecandidateerror", ({ errorCode }) => {
+              if (ice.errors.length < 8) ice.errors.push(errorCode);
+            });
+            this.addEventListener("icegatheringstatechange", () => {
+              if (ice.gathering.length < 12) ice.gathering.push(this.iceGatheringState);
+            });
+            this.addEventListener("iceconnectionstatechange", () => {
+              if (ice.states.length < 16) ice.states.push(this.iceConnectionState);
+            });
+          }
         }
         setConfiguration(config) {
           super.setConfiguration(relayOnly(config));
@@ -452,6 +472,49 @@ async function mediaProof(label) {
   report.checks.push(
     `${label}: both browsers exchange increasing video RTP bytes and decoded frames over selected TURN/UDP relay with connected DTLS`,
   );
+}
+async function checkChatLayout(page, role) {
+  const desktop = page.viewportSize();
+  try {
+    for (const [width, height] of [[320, 568], [568, 320], [844, 390]]) {
+      await page.setViewportSize({ width, height });
+      let result, visible = false;
+      try {
+        await waitFor(async () => {
+          result = await page.evaluate(() => {
+            const log = document.querySelector(".chat-messages");
+            const hidden = [
+              ".panel-header button",
+              ".chat-compose textarea",
+              ".chat-compose button[type=submit]",
+              ".meeting-dock .leave-button",
+            ].filter((selector) => {
+              const element = document.querySelector(selector);
+              if (!element) return true;
+              const rect = element.getBoundingClientRect();
+              const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+              return rect.left < 0 || rect.top < 0 || rect.bottom > innerHeight ||
+                rect.right > innerWidth || !element.contains(hit);
+            });
+            return {
+              hidden,
+              logHeight: log?.clientHeight,
+              distance: log && log.scrollHeight - log.scrollTop - log.clientHeight,
+              messageVisible: log?.querySelector("article:last-child p")?.getBoundingClientRect().top >= log?.getBoundingClientRect().top - 1,
+            };
+          });
+          visible = !result.hidden.length && result.logHeight >= 70 && result.messageVisible && Math.abs(result.distance) <= 1;
+          return visible;
+        }, `${role} chat lost its latest message or controls at ${width}x${height}`, 3000);
+      } finally {
+        (report.chatLayout ??= []).push({ role, width, height, ...result });
+        if (!visible)
+          await screenshot(page, `chat-${role}-${width}x${height}.png`);
+      }
+    }
+  } finally {
+    await page.setViewportSize(desktop);
+  }
 }
 async function camera(page) {
   const on = page.getByRole("button", {
@@ -812,6 +875,10 @@ try {
     "Shift+Enter inserts a line, Enter sends, the unread alert opens chat and the reply arrives",
   );
   await screenshot(guest, "connected-chat.png");
+  report.stage = "mobile chat rotation";
+  const layouts = await Promise.allSettled([checkChatLayout(host, "host"), checkChatLayout(guest, "guest")]);
+  for (const layout of layouts) if (layout.status === "rejected") throw layout.reason;
+  report.checks.push("host and guest keep the latest message, composer and dock in reach after rotation");
   report.stage = "deferred synthetic microphone permission and input selector";
   await checkDeferredMicrophone();
   report.stage = "silent synthetic audio and speaking indicator";
@@ -864,7 +931,7 @@ try {
     .waitFor();
   report.checks.push("guest explicitly leaves through ordinary meeting UI");
   report.safety = {
-    chromeMuted: true,
+    browserMuted: true,
     mediaElementsForcedMuted: true,
     audioDestinationConnectionsBlocked: true,
     host: await host.evaluate(() => ({ ...window.syntheticTransport.state })),
@@ -883,7 +950,7 @@ try {
 } catch (error) {
   report.failure = clean(error);
   report.safety = {
-    chromeMuted: true,
+    browserMuted: true,
     mediaElementsForcedMuted: true,
     audioDestinationConnectionsBlocked: true,
     host: await host

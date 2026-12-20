@@ -81,6 +81,17 @@ export function Chat({
     if (following.current) latest();
     else setBelow(true);
   }, [last?.id]);
+  useEffect(() => {
+    const element = messages.current;
+    if (!element) return;
+    // Keep the latest message in view when rotation or the composer changes
+    // the log height. A reader scrolling through history keeps their place.
+    const observer = new ResizeObserver(() => {
+      if (following.current) latest();
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (busy || pending.current || restriction || !text.trim()) return;
@@ -228,12 +239,12 @@ export function Chat({
           </article>
         ))}
       </div>
-      {below && (
-        <button className="chat-latest" onClick={latest}>
-          New messages <Icon name="arrow" size={14} />
-        </button>
-      )}
       <form className="chat-compose" onSubmit={(event) => void submit(event)}>
+        {below && (
+          <button type="button" className="chat-latest" onClick={latest}>
+            New messages <Icon name="arrow" size={14} />
+          </button>
+        )}
         <div
           className="chat-options chat-recipients"
           role="group"
@@ -262,8 +273,14 @@ export function Chat({
             </button>
           )}
           {host && recipient !== "everyone" && (
-            <span className="chat-recipient">
-              {target?.name ?? "Participant unavailable"} · Private
+            <span
+              className="chat-recipient"
+              title={`${target?.name ?? "Participant unavailable"} · Private`}
+            >
+              <span className="chat-recipient-name">
+                {target?.name ?? "Participant unavailable"}
+              </span>
+              <span>· Private</span>
             </span>
           )}
         </div>

@@ -102,7 +102,7 @@ To use an already isolated, self-hosted test installation, set `BASE_URL` to its
 
 ## Two-browser synthetic transport
 
-`scripts/browser-transport-test.mjs` is an optional local test of lobby admission, keyboard chat and unread notifications, video, a speaking indicator, whiteboard permissions, screen sharing, breakout assignment and return, reconnecting after a reload, and leaving. It runs two clean Chromium or Firefox contexts against its own disposable self-hosted core, PostgreSQL and embedded TURN/UDP server. Both browsers must select actual relay candidates with connected DTLS and exchange increasing RTP bytes and decoded video frames. The report records decoded frames per second and cipher names. Repeat from separate networks with real devices before choosing a public deployment size.
+`scripts/browser-transport-test.mjs` is an optional local test of lobby admission, keyboard chat, mobile rotation, unread notifications, video, a speaking indicator, whiteboard permissions, screen sharing, breakout assignment and return, reconnecting after a reload, and leaving. It runs two clean Chromium or Firefox contexts against its own disposable self-hosted core, PostgreSQL and embedded TURN/UDP server. Both browsers must select actual relay candidates with connected DTLS and exchange increasing RTP bytes and decoded video frames. The report records decoded frames per second, cipher names, and ICE state changes and error codes for each connection. Repeat from separate networks with real devices before choosing a public deployment size.
 
 Install the validation dependencies and Playwright Firefox as shown above. Build the three images below from the repository root. The runner uses their local image IDs and never builds or pulls images.
 

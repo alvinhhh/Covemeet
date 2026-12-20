@@ -172,6 +172,9 @@ rtc:
   use_external_ip: false
   advertise_internal_ip: true
   enable_loopback_candidate: true
+  # The relay and SFU share a container. TURN permits only this peer address.
+  ips:
+    includes: [127.0.0.1/32]
 keys:
   ${livekitKey}: ${livekitSecret}
 turn:
@@ -345,7 +348,7 @@ try {
     if (output)
       await writeFile(
         path.join(results, "browser.log"),
-        (output.stdout || "") + (output.stderr || ""),
+        redact((output.stdout || "") + (output.stderr || "")),
         { mode: 0o600 },
       );
   }
@@ -354,7 +357,7 @@ try {
   failure = redact(error);
 } finally {
   if (attempted) {
-    if (!startupComplete) {
+    if (!passed) {
       try {
         const id = await docker([...compose, "ps", "--all", "-q", "livekit"]);
         assert.match(id, /^[a-f0-9]{64}$/);
@@ -368,7 +371,8 @@ try {
         } catch (error) {
           logs = error;
         }
-        await save(path.join(results, "startup.json"), {
+        const evidence = startupComplete ? "transport-error.json" : "startup.json";
+        await save(path.join(results, evidence), {
           error: failure,
           livekitLog: redact((logs.stdout || "") + (logs.stderr || "")),
         });
