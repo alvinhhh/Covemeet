@@ -85,7 +85,7 @@ jobs:
             mkdir -p "$dir"
             jq '{
               profile, startedAt, finishedAt, images, status, result, passed, cleanup,
-              resourceSamples, workerResourceSamples, resources, info, lastPassed,
+              resourceSamples, workerResourceSamples, forwardingWarnings, resources, info, lastPassed,
               stages, hostEnd, roomDeletions, residualStage, recorderResources, capacity,
               audioCoverage, audioContent, content,
               failure: (.failure | if type == "object" then .stage else . end),

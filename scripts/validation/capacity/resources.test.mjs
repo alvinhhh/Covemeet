@@ -1,6 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { counters, sample, stopReason } from "./resources.mjs";
+import { counters, forwardingWarnings, sample, stopReason } from "./resources.mjs";
+
+test("capacity reports only count matching LiveKit warnings", () => {
+  const lines = [
+    "incomplete",
+    "null",
+    '{"msg":"too much ext packets","count":73,"room":"private"}',
+    '{"msg":"could not get packet from bucket","participant":"private"}',
+    '{"msg":"unrelated","details":"could not get packet from bucket"}',
+  ];
+  assert.deepEqual(forwardingWarnings(lines.join("\n")), {
+    parsed: 3, queueOverflows: 1, bucketMisses: 1,
+  });
+  assert.deepEqual(forwardingWarnings(""), {
+    parsed: 0, queueOverflows: 0, bucketMisses: 0,
+  });
+});
 
 test("capacity measurements use wall time and exclude reclaimable files", () => {
   const stats = {

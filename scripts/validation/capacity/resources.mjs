@@ -1,6 +1,26 @@
 import assert from "node:assert/strict";
 import { get } from "node:http";
 
+// These are sampled warnings, not absolute packet counts. Never return raw
+// fields from LiveKit logs, which can contain room and participant details.
+export function forwardingWarnings(logs) {
+  let queueOverflows = 0, bucketMisses = 0, parsed = 0;
+  for (const line of logs.split("\n")) {
+    if (!line) continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof record?.msg !== "string") continue;
+    parsed++;
+    if (record.msg === "too much ext packets") queueOverflows++;
+    if (record.msg === "could not get packet from bucket") bucketMisses++;
+  }
+  return { parsed, queueOverflows, bucketMisses };
+}
+
 export function sample(stats, previous) {
   const used = stats.memory_stats?.usage;
   const cache =

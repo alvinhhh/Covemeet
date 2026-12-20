@@ -17,6 +17,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   counters,
+  forwardingWarnings,
   sample,
   stopReason,
 } from "./validation/capacity/resources.mjs";
@@ -447,7 +448,8 @@ try {
       "  " + apiKey + ": " + JSON.stringify(apiSecret),
       ...turn,
       "logging:",
-      "  level: error",
+      "  level: warn",
+      "  json: true",
       "",
     ].join("\n"),
   );
@@ -624,6 +626,18 @@ try {
   summary.error = error.message.split("\n")[0].slice(0, 230);
   process.exitCode = 1;
 } finally {
+  if (services.livekit) {
+    try {
+      const { stdout, stderr } = await run(
+        "docker",
+        ["logs", "--tail", "512", services.livekit],
+        { env: dockerEnv, timeout: 5000, maxBuffer: 4 * 1024 * 1024 },
+      );
+      summary.forwardingWarnings = forwardingWarnings(stdout + "\n" + stderr);
+    } catch {
+      summary.forwardingWarnings = null;
+    }
+  }
   for (const kind of ["container", "network", "volume"])
     summary.cleanup[kind] = await removeAll(kind);
   await rm(tmp, { recursive: true, force: true });

@@ -4,12 +4,12 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "n
 import { isIPv4 } from "node:net";
 import { join, resolve } from "node:path";
 
-// Bound the time spent waiting for a batch on quiet calls. At high fan-out
-// the SFU can send one packet to several receivers per system call.
+// Allow a full webinar broadcast per buffer. Smaller batches can stall
+// forwarding while the previous buffer flushes. Quiet calls flush on time.
 export const rtcBatchIO = [
   "  batch_io:",
-  "    batch_size: 32",
-  "    max_flush_interval: 1ms",
+  "    batch_size: 1024",
+  "    max_flush_interval: 2ms",
 ];
 
 const defaults = {
