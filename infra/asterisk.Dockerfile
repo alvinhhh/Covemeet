@@ -35,7 +35,10 @@ RUN sh /build/prompts.sh /staging/var/lib/asterisk/sounds/en
 FROM debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3t64 openssl-provider-legacy libsrtp2-1 zlib1g \
     libsqlite3-0 libjansson4 libuuid1 libedit2 libncurses6 libstdc++6 libpcre2-8-0 \
-    apt libapt-pkg7.0 libc6 libc-bin \
+    apt libapt-pkg7.0 libc6 libc-bin login.defs passwd \
+    && for package in login.defs passwd; do \
+         dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$package")" ge '1:4.17.5-0+deb13u1' || exit 1; \
+       done \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge '3.0.4' \
     && for package in libc6 libc-bin; do \
          dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$package")" ge '2.41-12+deb13u6' || exit 1; \

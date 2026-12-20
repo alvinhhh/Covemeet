@@ -66,7 +66,7 @@ phone_vex_ready() {
     sip)
       gate_equal reference covemeet-sip:local "$reference" "$diagnostics" || return 1
       set -- .dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml
-      expected_source=3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa
+      expected_source=bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e
       expected_config='amd64||["/bin/sh","/usr/local/bin/covemeet-sip-entrypoint"]|null'
       files='08c03ac65838e1d34b826922ce543e89575667b63d7093e9a74ba456dfa3b43c /usr/bin/livekit-sip
 a90205500fbd60bed950af82c7d798853365898b863efd132fa6259bf1e14a86 /usr/local/bin/covemeet-sip-entrypoint
@@ -76,12 +76,13 @@ c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde /usr/lib/x86_64
 3a1d053113aa86882196c6d649222261e2e12cb5bc279a434952124cc4fcff20 /usr/lib/x86_64-linux-gnu/libssl.so.3
 95b6c56e628dbd98abd9b4a3c1b1e9784352d9209a05d29eb31e11aeb20178ab /usr/lib/x86_64-linux-gnu/libcrypto.so.3
 92e9b4167f9bbc237ca8f5526d82ee99ec9f8dbd0270ef1dd0ab24e2217f48e3 /usr/lib/x86_64-linux-gnu/libpcre2-8.so.0
-adb1a87b61096ea8d05137ae25302d349c6fcf0ad0feae2770f0b8173b2127ed /var/lib/dpkg/status'
+317d80bf5d592f98a71e14d2330591d6a339f631f37c5977835af748a1f26715 /usr/lib/x86_64-linux-gnu/libsqlite3.so.0
+b835b38e336b2b7e3558d7ce5bfb4e092c1a06f2cc6026458c47d54bc77d93ff /var/lib/dpkg/status'
       ;;
     asterisk)
       gate_equal reference covemeet-asterisk:local "$reference" "$diagnostics" || return 1
       set -- .dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml
-      expected_source=ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6
+      expected_source=1b11f2e396955268905b864010a090ce85fd97475c6b55ec884a3c94f47c4c8c
       expected_config='amd64|10001:10001|["/usr/sbin/asterisk","-f","-n","-C","/etc/asterisk/asterisk.conf"]|null'
       files='691341bf6ce7819a31dfb69c140787864c85297512b82c897852efb1902ce4f1 /usr/lib/libasteriskssl.so.1
 ff6aca23eb116acbec553bdb10d1dd2e0da7a3a0737a04da1d409ee19bcda135 /usr/lib/libasteriskpj.so.2
@@ -91,7 +92,8 @@ c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde /usr/lib/x86_64
 621fb67b4f6f9acc78c7777d1937ce6baf7104be4a7726b28321c5c6f6e05c3a /usr/local/lib/libxml2.so.16
 4cde661dc336a1a835e605532086c629f6279a312374c91795215b8489ad4bcf /usr/lib/x86_64-linux-gnu/libedit.so.2
 7f7c057d4a04af01365ebf056a59521499ab4454783c4f7b74bce9f53b80b471 /usr/lib/x86_64-linux-gnu/libncurses.so.6
-77b71f662e3bab8316e2ceb26ed45ae92082125063b7eadc1d3af9d7d39ad5fc /var/lib/dpkg/status'
+317d80bf5d592f98a71e14d2330591d6a339f631f37c5977835af748a1f26715 /usr/lib/x86_64-linux-gnu/libsqlite3.so.0
+c66e850bbc980ba1c7d5060b722cca470f435cb2c5a0dae5085de2e014922c8a /var/lib/dpkg/status'
       # Upstream embeds the build date, host and kernel in asterisk and
       # func_version.so. The other 303 modules retain exact reviewed hashes.
       modules=c1a9709315cefaac8fed1deade32ab98dd11c3fc4938571108db5c4fe972027e
@@ -128,6 +130,15 @@ c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde /usr/lib/x86_64
   code=0
   container=$(docker create "$image" 2>/dev/null) || code=$?
   gate_equal container-create-exit 0 "$code" "$diagnostics" || return 1
+  # Inspect the stopped image without executing programs from it. Reject a
+  # failed export, an empty inventory, or a new Perl loader or SQLite shell.
+  code=0
+  actual=$(docker export "$container" 2>/dev/null | tar -tf - 2>/dev/null |
+    awk '/(^|\/)var\/lib\/dpkg\/status$/ { inventory=1 }
+         /(^|\/)(Module\/Load\.pm|sqlite3)$/ { found=1 }
+         END { print !inventory ? "incomplete" : found ? "present" : "absent" }') || code=$?
+  gate_equal filesystem-inventory-exit 0 "$code" "$diagnostics" || result=1
+  gate_equal perl-loader-or-sqlite-shell absent "$actual" "$diagnostics" || result=1
   while read -r hash path; do
     name=${path##*/}
     code=0

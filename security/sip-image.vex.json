@@ -2,8 +2,8 @@
   "@context": "https://openvex.dev/ns/v0.2.0",
   "@id": "urn:uuid:a35e3f06-fab5-4ef8-b380-e4d0e5c80566",
   "author": "Covemeet",
-  "timestamp": "2026-12-12T00:54:01Z",
-  "version": 5,
+  "timestamp": "2026-12-20T10:13:00Z",
+  "version": 6,
   "statements": [
     {
       "vulnerability": {
@@ -17,7 +17,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The live Go/Cgo SIP executable and its mapped C audio libraries do not load libstdc++; the installed C++ aligned-allocation implementation is outside the configured service path.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -31,7 +31,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The live SIP executable and mapped C audio libraries do not use GNU PBDS binary_heap_tag::erase_if; libstdc++ is not mapped.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -45,7 +45,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The entrypoint invokes firewall commands then drops all capabilities before livekit-sip starts; the service does not invoke the affected privileged mount helper.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -59,7 +59,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The live SIP service does not invoke nsenter --join-cgroup or enter attacker-controlled namespaces. Its effective and bounding capabilities are empty.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -73,7 +73,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The live SIP service does not invoke the affected X-mount.subdir detached-tree path or provide an authorized fstab entry.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -87,7 +87,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The live SIP service does not invoke privileged SUID bind-mount owner/group/mode hooks.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -101,7 +101,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The SIP executable and mapped libraries do not import affected libacl pathname APIs; libacl is not mapped.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -115,7 +115,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The SIP entrypoint and live process do not execute recursive getfacl, setfacl, or chacl operations.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -129,7 +129,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The SIP entrypoint and live process do not invoke infocmp or parse terminal descriptions.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -143,7 +143,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The SIP entrypoint and live process do not run Perl Pod::Text or process attacker-supplied POD.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -157,7 +157,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The SIP entrypoint and live process do not run Perl Archive::Tar or parse attacker-supplied tar files.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries and launch configuration before applying this statement. It covers only the configured sip service, not other containers or host operator actions."
     },
     {
       "vulnerability": {
@@ -171,7 +171,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The pinned Go/Cgo SIP service uses C audio libraries and exposes no SQLite query or FTS5 table interface. It does not populate FTS5 detail=none tables or execute prefix MATCH queries; the affected doclist-merging path is outside the configured service. Reassess if SQLite, FTS5 or native database dependencies are introduced.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
     },
     {
       "vulnerability": {
@@ -185,7 +185,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The configured SIP service does not import SQLite database files or invoke FTS5 secure-delete. The pinned executable and reviewed native audio dependency path provide no corrupted FTS5 index deletion interface. Reassess if database import, SQLite native dependencies or FTS5 processing is introduced.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
     },
     {
       "vulnerability": {
@@ -199,7 +199,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The pinned SIP executable and reviewed native audio dependency path do not apply SQLite session changesets, and SIP requests expose no changeset input. The affected sqlite3changeset_apply path is outside the configured service. Reassess if SQLite changeset APIs or native database dependencies are introduced.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
     },
     {
       "vulnerability": {
@@ -213,7 +213,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The SIP service does not accept a LANG or catalog search path from callers. The inspected service executables do not import catopen. The launch check rejects image locale overrides.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
     },
     {
       "vulnerability": {
@@ -227,7 +227,7 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The image has only the C.utf8 locale directory and no locale archive. The SIP service does not select CP1255 or CP1258. The affected multibyte conversion does not run with these encodings.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
     },
     {
       "vulnerability": {
@@ -241,7 +241,77 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The SIP service never launches Perl or parses CPAN metadata. The reviewed filesystem has no CPAN::Meta::YAML module.",
-      "status_notes": "Reviewed Linux/amd64 sip source digest 3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
+      "status_notes": "Reviewed Linux/amd64 sip source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e; scripts/ci-image-security.sh verifies exact runtime binaries, package inventory and launch configuration before applying this statement. Applies only to the configured SIP entrypoint and service; arbitrary operator commands, changed locale environment, native dependencies or service configuration require reassessment."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119586"
+      },
+      "products": [
+        {
+          "@id": "covemeet-sip:local"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The SQLite command-line shell is absent. The configured LiveKit SIP service has no recovery command or subprocess that imports shell output.",
+      "status_notes": "Applies only to the Linux/amd64 test service with source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e. CI checks the package database, SQLite library, filesystem, executables and launch configuration. Reassess changes to the service, dialplan, database or modules."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-151128"
+      },
+      "products": [
+        {
+          "@id": "covemeet-sip:local"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The image lacks Module/Load.pm. The configured LiveKit SIP service never invokes Perl or loads caller-specified modules.",
+      "status_notes": "Applies only to the Linux/amd64 test service with source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e. CI checks the package database, SQLite library, filesystem, executables and launch configuration. Reassess changes to the service, dialplan, database or modules."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-151129"
+      },
+      "products": [
+        {
+          "@id": "covemeet-sip:local"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The image lacks Module/Load.pm. The configured LiveKit SIP service never invokes Perl or loads caller-specified modules.",
+      "status_notes": "Applies only to the Linux/amd64 test service with source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e. CI checks the package database, SQLite library, filesystem, executables and launch configuration. Reassess changes to the service, dialplan, database or modules."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-154739"
+      },
+      "products": [
+        {
+          "@id": "covemeet-sip:local"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The SIP executable and its native audio dependencies do not link to SQLite or run FTS5 queries. The entrypoint configures network rules and starts LiveKit SIP.",
+      "status_notes": "Applies only to the Linux/amd64 test service with source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e. CI checks the package database, SQLite library, filesystem, executables and launch configuration. Reassess changes to the service, dialplan, database or modules."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-154740"
+      },
+      "products": [
+        {
+          "@id": "covemeet-sip:local"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The SIP executable and its native audio dependencies do not link to SQLite or run FTS5 queries. The entrypoint configures network rules and starts LiveKit SIP.",
+      "status_notes": "Applies only to the Linux/amd64 test service with source digest bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e. CI checks the package database, SQLite library, filesystem, executables and launch configuration. Reassess changes to the service, dialplan, database or modules."
     }
   ]
 }

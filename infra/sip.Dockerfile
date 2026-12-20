@@ -19,7 +19,10 @@ COPY --from=builder /livekit-sip /usr/bin/livekit-sip
 COPY --from=builder /workspace/LICENSE.txt /workspace/NOTICE /usr/share/licenses/livekit-sip/
 RUN apt-get update && apt-get install -y --no-install-recommends iptables \
     libssl3t64 openssl openssl-provider-legacy libpcre2-8-0 \
-    apt libapt-pkg7.0 libc6 libc-bin zlib1g \
+    apt libapt-pkg7.0 libc6 libc-bin zlib1g login.defs passwd \
+    && for package in login.defs passwd; do \
+         dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$package")" ge '1:4.17.5-0+deb13u1' || exit 1; \
+       done \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' zlib1g)" ge '1:1.3.dfsg+really1.3.1-1+deb13u1' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge '3.0.4' \
     && for package in libc6 libc-bin; do \

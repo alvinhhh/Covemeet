@@ -51,8 +51,8 @@ test("reviewed source fingerprints match the declared file sets", () => {
   const repo = fileURLToPath(new URL("..", import.meta.url));
   for (const [files, expected] of [
     [".dockerignore Dockerfile package.json package-lock.json apps/api packages", "b3055a70f3a33e13c21b2854dc575c2ebca5f0110172854229b28ad6c35d709f"],
-    [".dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml", "3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa"],
-    [".dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml", "ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6"],
+    [".dockerignore infra/sip.Dockerfile infra/sip/entrypoint.sh infra/compose.sip-test.yaml", "bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e"],
+    [".dockerignore infra/asterisk.Dockerfile infra/asterisk infra/compose.sip-test.yaml", "1b11f2e396955268905b864010a090ce85fd97475c6b55ec884a3c94f47c4c8c"],
   ]) {
     const digest = spawnSync("bash", ["-c",
       `git ls-files -z -- ${files} | xargs -0 sha256sum | sha256sum`],
@@ -76,11 +76,13 @@ test("reviewed image VEX requires unchanged source and binaries; new findings st
     const vexFile = fileURLToPath(new URL(`../security/${name}-image.vex.json`, import.meta.url));
     await copyFile(vexFile, path.join(root, `security/${name}-image.vex.json`));
     const vex = JSON.parse(await readFile(vexFile, "utf8"));
-    assert.equal(vex.statements.length, 17);
+    assert.equal(vex.statements.length, 22);
     assert.ok(vex.statements.every((statement) =>
       statement.status === "not_affected" && statement.products[0]["@id"] === product));
     const identifiers = ["CVE-2026-146837", "CVE-2026-146838", "CVE-2026-148636",
-      "CVE-2026-119373", "CVE-2026-119374", "CVE-2026-119379"];
+      "CVE-2026-119373", "CVE-2026-119374", "CVE-2026-119379",
+      "CVE-2026-119586", "CVE-2026-151128", "CVE-2026-151129",
+      "CVE-2026-154739", "CVE-2026-154740"];
     const additions = vex.statements.filter((statement) =>
       identifiers.includes(statement.vulnerability.name));
     assert.deepEqual(additions.map((statement) => statement.vulnerability.name).sort(), identifiers.sort());
@@ -89,7 +91,7 @@ test("reviewed image VEX requires unchanged source and binaries; new findings st
 
   const stubs = {
     curl: "exit 0",
-    tar: 'cp "$STUB_GRYPE" "$4/grype"',
+    tar: 'if [ "$1" = -tf ]; then cat; else cp "$STUB_GRYPE" "$4/grype"; fi',
     git: 'case "$1" in rev-parse) printf "%040d\\n" 1;; ls-files) exit 0;; esac',
     sha256sum: `if [ "\${1:-}" = "--check" ]; then
   cat >/dev/null
@@ -116,10 +118,11 @@ if [ "$#" -gt 0 ]; then
       libxml2.so.16) digest=621fb67b4f6f9acc78c7777d1937ce6baf7104be4a7726b28321c5c6f6e05c3a;;
       libedit.so.2) digest=4cde661dc336a1a835e605532086c629f6279a312374c91795215b8489ad4bcf;;
       libncurses.so.6) digest=7f7c057d4a04af01365ebf056a59521499ab4454783c4f7b74bce9f53b80b471;;
+      libsqlite3.so.0) digest=317d80bf5d592f98a71e14d2330591d6a339f631f37c5977835af748a1f26715;;
       status)
         case "$KIND" in
-          asterisk) digest=77b71f662e3bab8316e2ceb26ed45ae92082125063b7eadc1d3af9d7d39ad5fc;;
-          *) digest=adb1a87b61096ea8d05137ae25302d349c6fcf0ad0feae2770f0b8173b2127ed;;
+          asterisk) digest=c66e850bbc980ba1c7d5060b722cca470f435cb2c5a0dae5085de2e014922c8a;;
+          *) digest=b835b38e336b2b7e3558d7ce5bfb4e092c1a06f2cc6026458c47d54bc77d93ff;;
         esac;;
       *) exit 9;;
   esac
@@ -158,6 +161,10 @@ if [ "\${NATIVE_IMPORT_MISMATCH:-0}" = 1 ]; then printf '%s\\n' 'U strfmon@GLIBC
         esac;;
       *) printf 'sha256:%064d\\n' 1;;
     esac;;
+  export)
+    [ "\${EXPORT_FAIL:-0}" = 0 ] || exit 7
+    if [ "\${EMPTY_INVENTORY:-0}" = 0 ]; then echo var/lib/dpkg/status; fi
+    echo "\${ADDED_FILE:-usr/bin/perl}";;
   create) printf '%s\\n' fixture-container;;
   cp)
     [ "$3" != "fixture-container:\${COPY_FAIL:-}" ] || exit 9
@@ -231,8 +238,8 @@ esac`,
   assert.equal(JSON.parse(await readFile(path.join(root, "security-results/images/core.image.json"), "utf8")).vexApplied, false);
 
   for (const [name, digest] of [
-    ["sip", "3cb389b8f5408be78c39c2c77b90118f633f4735c5be5c9715b0a8b92915defa"],
-    ["asterisk", "ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6"],
+    ["sip", "bca973354f107a44166736cce855c63c98a67d3a27a74433391ad21839468a8e"],
+    ["asterisk", "1b11f2e396955268905b864010a090ce85fd97475c6b55ec884a3c94f47c4c8c"],
   ]) {
     const result = run({ KIND: name, SOURCE_DIGEST: digest }, `${name}=covemeet-${name}:local`);
     assert.equal(result.status, 0, result.stderr);
@@ -251,7 +258,7 @@ esac`,
   const diagnosticPath = path.join(root, "security-results/images/asterisk.vex-gate.tsv");
   const diagnosticRows = async () => new Map((await readFile(diagnosticPath, "utf8")).trim().split("\n").slice(1)
     .map(line => { const [name, expected, actual, passed] = line.split("\t"); return [name, { expected, actual, passed }]; }));
-  const asteriskEnv = { KIND: "asterisk", SOURCE_DIGEST: "ada96d9b0da74aa910c264a910d6d1c50fd568998713583d0cb4880089fa0af6" };
+  const asteriskEnv = { KIND: "asterisk", SOURCE_DIGEST: "1b11f2e396955268905b864010a090ce85fd97475c6b55ec884a3c94f47c4c8c" };
   assert.equal(run(asteriskEnv, "asterisk=covemeet-asterisk:local").status, 0);
   const validRows = await diagnosticRows();
   assert.equal(validRows.get("module-count").actual, "304");
@@ -265,6 +272,11 @@ esac`,
     [{ CONFIG_MISMATCH: "1" }, "launch-config-sha256", "0".repeat(64)],
     [{ INSPECT_FAIL: "1" }, "image-inspect-exit", "8"],
     [{ LOCALE_OVERRIDE: "1" }, "locale-or-perl-overrides", "present"],
+    [{ EXPORT_FAIL: "1" }, "filesystem-inventory-exit", "7"],
+    [{ EMPTY_INVENTORY: "1" }, "perl-loader-or-sqlite-shell", "incomplete"],
+    [{ ADDED_FILE: "usr/bin/sqlite3" }, "perl-loader-or-sqlite-shell", "present"],
+    [{ ADDED_FILE: "usr/share/perl/Module/Load.pm" }, "perl-loader-or-sqlite-shell", "present"],
+    [{ COPY_FAIL: "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0" }, "copy:/usr/lib/x86_64-linux-gnu/libsqlite3.so.0", "9"],
     [{ COPY_FAIL: "/var/lib/dpkg/status" }, "copy:/var/lib/dpkg/status", "9"],
     [{ HASH_FAIL: "libc.so.6" }, "hash-exit:/usr/lib/x86_64-linux-gnu/libc.so.6", "6"],
     [{ BINARY_MISMATCH: "1" }, "sha256:/var/lib/dpkg/status", "0".repeat(64)],
