@@ -36,6 +36,6 @@
     "@fastify/static": {
       "glob": "14.0.9"
     },
-    "vite": "7.3.7"
+    "vite": "7.3.8"
   }
 }
